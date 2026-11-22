@@ -181,6 +181,11 @@ class Parser:
             self._reasoning_parser is None
             or self._reasoning_parser.engine_based_streaming
         ) and (self._tool_parser is None or self._tool_parser.engine_based_streaming)
+        # Ripple can open reasoning after content starts. With no tool
+        # parser, keep the reasoning grammar active for the entire stream.
+        self._reasoning_engine_streams_all = self._tool_parser is None and getattr(
+            self._reasoning_parser, "opens_reasoning_in_content", False
+        )
         if (
             self._reasoning_parser is None
             and self._tool_parser is not None
@@ -860,7 +865,7 @@ class DelegatingParser(Parser):
     def _in_reasoning_phase(self, state: StreamState) -> bool:
         if self._reasoning_parser is None:
             return False
-        return not state.reasoning_ended
+        return not state.reasoning_ended or self._reasoning_engine_streams_all
 
     def _in_tool_call_phase(self, state: StreamState) -> bool:
         if self._tool_parser is None:
@@ -1049,7 +1054,7 @@ class DelegatingParser(Parser):
                 should_transition = self._is_reasoning_end_streaming(
                     current_token_ids, delta_token_ids
                 )
-            if should_transition:
+            if should_transition and not self._reasoning_engine_streams_all:
                 state.reasoning_ended = True
                 reasoning_transitioned = True
                 # The output closed reasoning.
@@ -1185,7 +1190,11 @@ class DelegatingParser(Parser):
             # characters from tool-call markup it saw with
             # skip_tool_parsing=True.  Flushing that would leak spurious
             # content (e.g. a stray '"'), so skip it.
-            if parser is self._reasoning_parser and reasoning_ended:
+            if (
+                parser is self._reasoning_parser
+                and reasoning_ended
+                and not self._reasoning_engine_streams_all
+            ):
                 continue
             finish = getattr(parser, "finish_streaming", None)
             if finish is None:

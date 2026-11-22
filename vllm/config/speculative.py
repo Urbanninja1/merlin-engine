@@ -743,6 +743,12 @@ class SpeculativeConfig:
             hf_config.update(transformers_mtp_overrides)
             return hf_config
         initial_architecture = hf_config.architectures[0]
+        if initial_architecture == "DFlash2DraftModel" and getattr(
+            hf_config, "no_rope_layers", None
+        ):
+            # Ripple's DFlash2 drafter is the one with NoPE layers.
+            hf_config.update({"architectures": ["DFlash2RicursiveDraftModel"]})
+            return hf_config
         if initial_architecture == "RadioMBartPrefixForCausalLM" and getattr(
             getattr(hf_config, "decoder", None), "causal_vision_prefix", False
         ):
