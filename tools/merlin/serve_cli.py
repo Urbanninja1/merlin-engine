@@ -164,8 +164,10 @@ def _peer_test(inv: pf.Inventory) -> Callable[[list[int]], bool]:
     as P2P off), so such cards never join a P2P-connected set here either."""
     small = {g.index for g in inv.gpus if g.bar1_mib is not None and g.bar1_mib < pf.BAR1_MIN_MIB}
     if inv.p2p_ok is None:
-        return lambda cards: len(cards) < 2 or (inv.p2p == "on" and not small & set(cards))
-    ok = {(a, b) for a, b in inv.p2p_ok if a not in small and b not in small}
+        return lambda cards: len(cards) < 2 or (
+            inv.p2p == "on" and not any(inv.bar1_blocks(a, b, small) for a, b in combinations(cards, 2))
+        )
+    ok = {(a, b) for a, b in inv.p2p_ok if not inv.bar1_blocks(a, b, small)}
     ok |= {(b, a) for a, b in ok}
     return lambda cards: all((a, b) in ok for a, b in combinations(cards, 2))
 
@@ -256,6 +258,20 @@ def _pick_subset(inv: pf.Inventory, prof: dict[str, Any], pool: list[pf.Gpu], ne
     idx = [g.index for g in _order(inv, prof, _idle(pool), need)]
     if need > len(idx):
         return None
+    if prof["match"].get("link") == "nvlink":
+        tp = int(prof["layout"]["tp"])
+        if not pf.nvlink_profiles_enabled() or tp < 2 or need % tp:
+            return None
+        peer = _peer_test(inv)
+
+        def bridged(cards: list[int]) -> bool:
+            return peer(cards) and all(inv.nvlink_pair(a, b) for a, b in combinations(cards, 2))
+
+        try:
+            groups = _disjoint_cliques(inv, idx, tp, need // tp, bridged, budget)
+        except _SearchBudget:
+            return None
+        return [card for group in groups for card in group] if groups else None
     if want_p2p in ("on", "any"):
         clique = _peer_test(inv)
         try:  # the first P2P-connected set in order, pruned to each card's peers and bounded (32 cards, no P2P: 32 steps)
@@ -450,7 +466,9 @@ def _ordered_candidates(reg: dict[str, Any], name: str, profile: str | None, tp:
         if p["status"] == "tested":
             return 0 if p["match"]["cards"] > 1 else 2
         return 1 if _no_p2p_twin(p) else 3
-    return sorted(cands, key=lambda p: (tier(p), -p["match"]["cards"], p.get("rank", 9)))
+    return sorted(cands, key=lambda p: (
+        tier(p), -p["match"]["cards"], p["match"].get("link") != "nvlink", p.get("rank", 9),
+    ))
 
 
 def _fits_class(p: dict[str, Any], group: list[pf.Gpu]) -> bool:

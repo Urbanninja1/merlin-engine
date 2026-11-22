@@ -4694,13 +4694,21 @@ def _small_bar1(text: str) -> set[int]:
     return small
 
 
-def peer_access(gpus: list[int], topo: str | None, memory: str | None) -> str:
-    """on / off / partial among ``gpus`` from the two nvidia-smi reports; unknown when the matrix is unreadable."""
+def peer_access(
+    gpus: list[int], topo: str | None, memory: str | None, links: str | None = None
+) -> str:
+    """on / off / partial among the selected cards; unknown without a driver matrix."""
     ok = _p2p_ok_pairs(topo) if topo else None
     if ok is None:
         return "unknown"
     small = _small_bar1(memory or "")
-    ok = {(a, b) for a, b in ok if a not in small and b not in small}
+    nvlink = set()
+    if os.environ.get("MERLIN_NVLINK_PROFILES") == "1" and links:
+        from preflight import parse_topo_matrix
+
+        kinds, _ = parse_topo_matrix(links)
+        nvlink = {frozenset((a, b)) for a, b, kind in kinds if kind.startswith("NV")}
+    ok = {(a, b) for a, b in ok if (a not in small and b not in small) or frozenset((a, b)) in nvlink}
     ok |= {(b, a) for a, b in ok}
     states = [(a, b) in ok for a in gpus for b in gpus if a != b]
     return "on" if states and all(states) else "off" if not any(states) else "partial"
@@ -4709,7 +4717,8 @@ def peer_access(gpus: list[int], topo: str | None, memory: str | None) -> str:
 def _probe_peer_access(gpus: list[int]) -> str:
     """The driver's peer access among ``gpus`` (on / off / partial / unknown), read as preflight reads it: nvidia-smi
     topo -p2p r, with BAR1 under 1 GiB counting as no peer."""
-    return peer_access(gpus, _smi(["topo", "-p2p", "r"]), _smi(["-q", "-d", "MEMORY"]))
+    links = _smi(["topo", "-m"]) if os.environ.get("MERLIN_NVLINK_PROFILES") == "1" else None
+    return peer_access(gpus, _smi(["topo", "-p2p", "r"]), _smi(["-q", "-d", "MEMORY"]), links)
 
 
 def select_p2p_twin(profile_id: str, environ: dict[str, str],

@@ -38,6 +38,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable
+from itertools import combinations
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -146,6 +147,14 @@ class Inventory:
                 return str(kind)
         return None
 
+    def nvlink_pair(self, a: int, b: int) -> bool:
+        return (self.link(a, b) or "").startswith("NV")
+
+    def bar1_blocks(self, a: int, b: int, small: set[int]) -> bool:
+        return (a in small or b in small) and not (
+            nvlink_profiles_enabled() and self.nvlink_pair(a, b)
+        )
+
     def p2p_among(self, gpus: list[int], driver_view: bool = False) -> str:
         """The effective P2P view restricted to ``gpus``: on / off / partial, or the host view when pairs are unknown.
         A card with BAR1 under 1 GiB has no usable peer (NCCL hangs at warmup on any P2P pair with it), so its pairs
@@ -154,8 +163,9 @@ class Inventory:
         if len(gpus) < 2:
             return self.p2p
         if self.p2p_ok is None:
-            return "off" if (small & set(gpus) and self.p2p == "on") else self.p2p
-        ok = {(a, b) for a, b in self.p2p_ok if a not in small and b not in small}
+            blocked = any(self.bar1_blocks(a, b, small) for a, b in combinations(gpus, 2))
+            return "off" if blocked and self.p2p == "on" else self.p2p
+        ok = {(a, b) for a, b in self.p2p_ok if not self.bar1_blocks(a, b, small)}
         ok |= {(b, a) for a, b in ok}
         states = [(a, b) in ok for a in gpus for b in gpus if a != b]
         if all(states):
@@ -990,6 +1000,32 @@ def missing_peer_pairs(
     ]
 
 
+def nvlink_profiles_enabled() -> bool:
+    return os.environ.get("MERLIN_NVLINK_PROFILES") == "1"
+
+
+def profile_link_fits(profile: dict[str, Any], inv: Inventory, cards: list[int]) -> bool:
+    if profile["match"].get("link") != "nvlink":
+        return True
+    groups = tp_groups(profile["layout"], cards)
+    return nvlink_profiles_enabled() and bool(groups) and all(
+        len(group) > 1 and all(inv.nvlink_pair(a, b) for a, b in combinations(group, 2))
+        for group in groups
+    )
+
+
+def profile_p2p(profile: dict[str, Any], inv: Inventory, default: str, requested: str) -> str:
+    """NVLink rows use peer access within their TP groups."""
+    cards = [gpu.index for gpu in inv.gpus]
+    if requested != "auto" or profile["match"].get("link") != "nvlink":
+        return default
+    if not profile_link_fits(profile, inv, cards):
+        return default
+    return "on" if all(
+        inv.p2p_among(group) == "on" for group in tp_groups(profile["layout"], cards)
+    ) else "off"
+
+
 def tp_groups(layout: dict[str, Any], cards: list[int]) -> list[list[int]]:
     """The tensor-parallel groups of a row's layout over ``cards`` in rank order.
 
@@ -1023,7 +1059,9 @@ def ipc_gaps(
         cards = ",".join(map(str, group))
         for c in group:
             b = bar1.get(c)
-            if b is not None and b < BAR1_MIN_MIB:
+            if b is not None and b < BAR1_MIN_MIB and any(
+                inv.bar1_blocks(c, peer, {c}) for peer in group if peer != c
+            ):
                 text = (
                     f"{asked} GPU {c} BAR1 {b} MiB < 1 GiB (TP group GPUs {cards}): "
                     "the PCIe-IPC all-reduce maps its peers' buffers through BAR1"
@@ -1071,12 +1109,14 @@ def effective_p2p(
     if n < 2:
         return "n/a"
     bars = [g.bar1_mib for g in inv.gpus if g.bar1_mib is not None]
-    small = [
-        g.index
-        for g in inv.gpus
-        if g.bar1_mib is not None and g.bar1_mib < BAR1_MIN_MIB
-    ]
-    driver = inv.p2p
+    small_cards = {
+        g.index for g in inv.gpus if g.bar1_mib is not None and g.bar1_mib < BAR1_MIN_MIB
+    }
+    cards = [g.index for g in inv.gpus]
+    small = sorted(c for c in small_cards if any(
+        inv.bar1_blocks(c, d, small_cards) for d in cards if c != d
+    ))
+    driver = inv.p2p_among(cards, driver_view=True) if nvlink_profiles_enabled() else inv.p2p
     # Ipc keeps NCCL off its P2P transport; only
     # the PCIe-IPC all-reduce maps peer buffers, inside each TP group: evaluate checks
     # those groups once the row (so the layout) is known (ipc_gaps). Selection runs on
@@ -1210,7 +1250,8 @@ def explain_no_profile(
 
 
 def _candidates(
-    reg: dict[str, Any], model: str, n: int, arch: str, vclass: int | None, p2p: str, checkpoint: str | None = None
+    reg: dict[str, Any], model: str, n: int, arch: str, vclass: int | None, p2p: str, checkpoint: str | None = None,
+    *, inventory: Inventory | None = None, requested: str = "auto",
 ) -> list[dict[str, Any]]:
     out = []
     # automatic selection never crosses checkpoints: the requested checkpoint's rows only (the split merlin serve uses)
@@ -1218,15 +1259,20 @@ def _candidates(
         m = p["match"]
         if arch not in m["arch"] or m["cards"] != n or m["vram_gib"] != vclass:
             continue
+        state = p2p
+        if inventory is not None:
+            if not profile_link_fits(p, inventory, [g.index for g in inventory.gpus]):
+                continue
+            state = profile_p2p(p, inventory, p2p, requested)
         if (
             model in STRICT_P2P_MODELS
             and n >= 2
             and m["p2p"] in ("on", "off")
-            and m["p2p"] != p2p
+            and m["p2p"] != state
         ):
             continue
         # a 27B / Super VL row qualified with peer-to-peer never runs without it (merlin serve refuses it too)
-        if model not in STRICT_P2P_MODELS and n >= 2 and m["p2p"] == "on" and p2p != "on":
+        if model not in STRICT_P2P_MODELS and n >= 2 and m["p2p"] == "on" and state != "on":
             continue
         out.append(p)
     return out
@@ -1474,6 +1520,7 @@ def evaluate(
             rep.exit_code = 2
             return rep
         cands = [prof]
+        rep.effective_p2p = profile_p2p(prof, inv, rep.effective_p2p, p2p)
         m = prof["match"]
         mism = []
         if arch not in m["arch"]:
@@ -1482,6 +1529,8 @@ def evaluate(
             mism.append(f"{n} cards, profile is for {m['cards']}")
         if m["vram_gib"] != vclass:
             mism.append(f"VRAM class {vclass}, profile is for {m['vram_gib']}")
+        if not profile_link_fits(prof, inv, [g.index for g in inv.gpus]):
+            mism.append("the profile requires opt-in NVLink within every TP group")
         if (
             model in STRICT_P2P_MODELS
             and n >= 2
@@ -1504,16 +1553,20 @@ def evaluate(
                 + "; ".join(mism),
             )
     else:
-        cands = _candidates(reg, model, n, arch, vclass, rep.effective_p2p, checkpoint)
+        cands = _candidates(
+            reg, model, n, arch, vclass, rep.effective_p2p, checkpoint, inventory=inv, requested=p2p,
+        )
         if cands:
             def keyf(p: dict[str, Any]) -> tuple[Any, ...]:
-                exact = 0 if p["match"]["p2p"] == rep.effective_p2p else 1
+                state = profile_p2p(p, inv, rep.effective_p2p, p2p)
+                exact = 0 if p["match"]["p2p"] == state else 1
                 lat = 0 if (prefer_latency and p.get("latency")) else 1
                 tested = 0 if p["status"] == "tested" else 1  # tested rows first
                 # a named alternative (auto_select false) runs by --profile
                 named = 0 if R.auto_selectable(p) else 1
                 blocked = 1 if R.blocked_reason(p) else 0  # a blocked row is picked only to say why it refuses
-                return (blocked, named, lat, tested, p.get("rank", 9), exact)
+                link = 0 if p["match"].get("link") == "nvlink" else 1
+                return (blocked, named, lat, tested, link, p.get("rank", 9), exact)
 
             cands.sort(key=keyf)
     if not cands:
@@ -1533,6 +1586,8 @@ def evaluate(
         return rep
 
     prof = cands[0]
+    effective = rep.effective_p2p
+    rep.effective_p2p = profile_p2p(prof, inv, effective, p2p)
     blocked = R.blocked_reason(prof)
     if blocked:  # the row matches the hardware but has no proven fit: refuse it instead of starting it to OOM
         rep.no_profile_reason = f"{prof['id']} matches these cards but is blocked: {blocked}"
@@ -1546,7 +1601,7 @@ def evaluate(
             model in STRICT_P2P_MODELS
             and n >= 2
             and p["match"]["p2p"] in ("on", "off")
-            and p["match"]["p2p"] != rep.effective_p2p
+            and p["match"]["p2p"] != profile_p2p(p, inv, effective, p2p)
         )
 
     rep.alternatives = [
@@ -1559,6 +1614,7 @@ def evaluate(
             for p in reg["profiles"]
             if p["id"] not in listed
             and compatible(p)
+            and profile_link_fits(p, inv, [g.index for g in inv.gpus])
             and p["match"]["cards"] == n
             and p["match"]["vram_gib"] == vclass
             and arch in p["match"]["arch"]
