@@ -40,6 +40,7 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
                 layer.ckpt_up_proj_name,
                 layer.ckpt_down_proj_name,
             )
+            if proj_name is not None
         ]
         # TODO: refactor this to use expert_mapping and check all layer numbers
         all_scheme_dicts = [
