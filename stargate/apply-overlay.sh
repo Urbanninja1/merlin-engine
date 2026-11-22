@@ -7,18 +7,25 @@ venv=${1:?usage: apply-overlay.sh VENV HASH-REPORT}
 report=${2:?usage: apply-overlay.sh VENV HASH-REPORT}
 base=7a4b3e37678c97be594fe6af937c262e2fae388b
 
-readarray -t paths < <("$venv/bin/python" -P -c '
+site=$("$venv/bin/python" -P -c '
+from importlib.metadata import distribution
+import json
 from pathlib import Path
+import sys
 import sysconfig
-import vllm
+
+source = json.loads(distribution("vllm").read_text("direct_url.json"))
+if source["url"] != Path(sys.argv[1]).as_uri() or not source["dir_info"].get("editable"):
+    raise SystemExit("The Merlin wheel installer must bind this checkout to the venv.")
 print(Path(sysconfig.get_path("purelib")).resolve())
-print(Path(vllm.__file__).resolve().parent)
-')
-if [[ ${#paths[@]} != 2 || "${paths[1]}" != "$checkout/vllm" ]]; then
-    printf 'The Merlin wheel installer must bind this checkout to the venv.\n' >&2
-    exit 1
-fi
-site=${paths[0]}
+' "$checkout")
+
+# An incomplete site-packages/vllm tree would otherwise shadow setuptools'
+# editable finder as a namespace. Expose the complete pinned package through
+# Python's filesystem importer before retaining the overlay copies.
+printf '%s\n' "$checkout" > "$site/stargate_merlin_overlay.pth"
+origin=$("$venv/bin/python" -P -c 'import vllm; print(vllm.__file__)')
+[[ "$origin" == "$checkout/vllm/__init__.py" ]]
 commit=$(git -C "$checkout" rev-parse HEAD)
 git -C "$checkout" merge-base --is-ancestor "$base" "$commit"
 git -C "$checkout" diff --quiet "$commit" -- vllm tools/merlin
