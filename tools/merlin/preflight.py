@@ -1004,10 +1004,14 @@ def nvlink_profiles_enabled() -> bool:
     return os.environ.get("MERLIN_NVLINK_PROFILES") == "1"
 
 
+def profile_tp_layout(profile: dict[str, Any]) -> dict[str, Any]:
+    return profile.get("layout") or {"tp": profile["serve"]["tensor_parallel"]}
+
+
 def profile_link_fits(profile: dict[str, Any], inv: Inventory, cards: list[int]) -> bool:
     if profile["match"].get("link") != "nvlink":
         return True
-    groups = tp_groups(profile["layout"], cards)
+    groups = tp_groups(profile_tp_layout(profile), cards)
     return nvlink_profiles_enabled() and bool(groups) and all(
         len(group) > 1 and all(inv.nvlink_pair(a, b) for a, b in combinations(group, 2))
         for group in groups
@@ -1022,7 +1026,7 @@ def profile_p2p(profile: dict[str, Any], inv: Inventory, default: str, requested
     if not profile_link_fits(profile, inv, cards):
         return default
     return "on" if all(
-        inv.p2p_among(group) == "on" for group in tp_groups(profile["layout"], cards)
+        inv.p2p_among(group) == "on" for group in tp_groups(profile_tp_layout(profile), cards)
     ) else "off"
 
 

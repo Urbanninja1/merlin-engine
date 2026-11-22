@@ -259,7 +259,7 @@ def _pick_subset(inv: pf.Inventory, prof: dict[str, Any], pool: list[pf.Gpu], ne
     if need > len(idx):
         return None
     if prof["match"].get("link") == "nvlink":
-        tp = int(prof["layout"]["tp"])
+        tp = int(pf.profile_tp_layout(prof)["tp"])
         if not pf.nvlink_profiles_enabled() or tp < 2 or need % tp:
             return None
         peer = _peer_test(inv)

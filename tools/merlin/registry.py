@@ -590,8 +590,6 @@ def _check_flash_next_profile(
     errs.extend(_ipc_mode_errors(pid, p))
     if m["p2p"] not in ("on", "off", "any"):
         errs.append(f"{pid}: match.p2p must be on, off or any")
-    if "link" in m and (m["link"] != "nvlink" or int(lay.get("tp") or 1) < 2):
-        errs.append(f"{pid}: match.link must be nvlink with tensor parallelism of at least 2")
     if m["p2p"] == "on" and "on" not in ic.get("modes", {}):
         errs.append(f"{pid}: matches P2P hosts but has no 'on' interconnect mode")
     if m["p2p"] == "off" and "off" not in ic.get("modes", {}):
@@ -740,6 +738,11 @@ def validate_registry(reg: dict[str, Any]) -> list[str]:
         from inkling2_lane import validate_registry as validate_inkling
 
         errs.extend(validate_inkling(reg))
+    for p in reg["profiles"]:
+        match = p.get("match") or {}
+        tp = (p.get("layout") or {}).get("tp") or (p.get("serve") or {}).get("tensor_parallel", 1)
+        if "link" in match and (match["link"] != "nvlink" or not isinstance(tp, int) or tp < 2):
+            errs.append(f"{p.get('id')}: match.link must be nvlink with tensor parallelism of at least 2")
     if reg["model"] == "flash-next" and REFERENCE_ID not in seen:
         errs.append(f"reference profile {REFERENCE_ID} is missing")
     if "launch" not in reg:
