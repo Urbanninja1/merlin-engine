@@ -81,6 +81,12 @@ class RicursiveMLP(nn.Module):
         return x
 
 
+def _separate_attention_gate(config: RicursiveConfig) -> bool:
+    quantization = getattr(config, "quantization_config", None) or {}
+    groups = quantization.get("config_groups", {})
+    return config.use_gated_attention and config.gate_full_precision and "ripple_w8a16" in groups
+
+
 class RicursiveAttention(nn.Module):
     def __init__(
         self,
@@ -109,19 +115,30 @@ class RicursiveAttention(nn.Module):
         self.gate_full_precision = config.gate_full_precision
         self.use_valres = config.use_valres
 
-        # V reads a different input than Q/K/G when value residuals are on,
-        # so only Q, K and the output gate share a projection.
-        qkg_sizes = [self.total_num_heads * self.head_dim]
-        qkg_sizes.append(self.total_num_kv_heads * self.head_dim)
-        if self.use_gated_attention:
-            qkg_sizes.append(self.total_num_heads * self.head_dim)
-        self.qkg_proj = MergedColumnParallelLinear(
-            hidden_size,
-            qkg_sizes,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkg_proj",
-        )
+        # Q and K can share a packed projection. A converted checkpoint keeps
+        # the gate's original BF16 weights, so it cannot share the INT8 storage.
+        q_out = self.total_num_heads * self.head_dim
+        k_out = self.total_num_kv_heads * self.head_dim
+        if _separate_attention_gate(config):
+            self.qk_proj = MergedColumnParallelLinear(
+                hidden_size,
+                [q_out, k_out],
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qk_proj",
+            )
+            self.g_proj = ColumnParallelLinear(
+                hidden_size, q_out, bias=False, prefix=f"{prefix}.g_proj"
+            )
+            self.qkg_proj = None
+        else:
+            self.qkg_proj = MergedColumnParallelLinear(
+                hidden_size,
+                [q_out, k_out, q_out] if self.use_gated_attention else [q_out, k_out],
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkg_proj",
+            )
         self.v_proj = ColumnParallelLinear(
             hidden_size,
             self.total_num_kv_heads * self.head_dim,
@@ -170,11 +187,16 @@ class RicursiveAttention(nn.Module):
         hidden_states: torch.Tensor,
         value_residual: torch.Tensor | None,
     ) -> torch.Tensor:
-        qkg, _ = self.qkg_proj(hidden_states)
-        q, k, g = qkg.split(
-            [self.q_size, self.kv_size, qkg.shape[-1] - self.q_size - self.kv_size],
-            dim=-1,
-        )
+        if self.qkg_proj is None:
+            qk, _ = self.qk_proj(hidden_states)
+            q, k = qk.split([self.q_size, self.kv_size], dim=-1)
+            g, _ = self.g_proj(hidden_states)
+        else:
+            qkg, _ = self.qkg_proj(hidden_states)
+            q, k, g = qkg.split(
+                [self.q_size, self.kv_size, qkg.shape[-1] - self.q_size - self.kv_size],
+                dim=-1,
+            )
         value_input = hidden_states
         if self.use_valres:
             blend = torch.sigmoid(self.value_res_lambda).to(hidden_states.dtype)
@@ -365,6 +387,7 @@ class RicursiveForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
     )
     packed_modules_mapping = {
         "qkg_proj": ["q_proj", "k_proj", "g_proj"],
+        "qk_proj": ["q_proj", "k_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 
@@ -373,6 +396,11 @@ class RicursiveForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.config = config
+        if _separate_attention_gate(config):
+            stacked = self.hf_to_vllm_mapper.orig_to_new_stacked.copy()
+            del stacked[".g_proj"]
+            stacked.update({".q_proj": (".qk_proj", 0), ".k_proj": (".qk_proj", 1)})
+            self.hf_to_vllm_mapper = WeightsMapper(orig_to_new_stacked=stacked)
 
         self.model = RicursiveModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
