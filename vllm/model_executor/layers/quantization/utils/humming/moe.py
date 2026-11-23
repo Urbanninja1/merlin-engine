@@ -339,6 +339,28 @@ def _replace_layer_parameters(
         setattr(layer, param_name, param)
 
 
+def _convert_symmetric_int4_in_expert_batches(schema, tensors):
+    """Bound Humming's INT4 repack workspace while retaining whole-layer semantics."""
+    weight = tensors["weight"]
+    output = None
+    converted_schema = schema
+    offset = 0
+    for batch in weight.split(4):
+        batch_schema, converted = schema.convert_symmetric_integer_weight({"weight": batch})
+        if batch_schema is schema:
+            # The minimum signed value in any batch prevents conversion of
+            # the entire tensor, including batches already converted.
+            return schema, tensors
+        if output is None:
+            output = torch.empty_like(weight)
+            converted_schema = batch_schema
+        output[offset : offset + len(batch)].copy_(converted["weight"])
+        offset += len(batch)
+    if output is None:
+        return schema, tensors
+    return converted_schema, {**tensors, "weight": output}
+
+
 def _convert_sublayer_to_humming(
     layer: "RoutedExperts",
     sublayer_name: str,
@@ -362,13 +384,26 @@ def _convert_sublayer_to_humming(
     if sublayer_name == "w13" and layer.moe_config.activation.is_gated:
         shape_n_stacks = [shape_n // 2] * 2
 
+    bounded_int4_repack = (
+        not layer.moe_config.activation.is_gated
+        and not layer.moe_config.use_ep
+        and layer.moe_config.tp_size == 1
+        and getattr(weight_schema, "format", None) == "pack-quantized"
+        and getattr(weight_schema, "symmetric", False)
+        and getattr(weight_schema, "num_bits", None) == 4
+    )
     converted_weight_schema, converted_tensors = weight_schema.convert_humming(
         tensors=tensors,
         shape_n_stacks=shape_n_stacks,
         shape_k_stacks=shape_k_stacks,
         param_dtype=param_dtype,
         num_experts=num_experts,
+        convert_symmetric_integer=not bounded_int4_repack,
     )
+    if bounded_int4_repack:
+        converted_weight_schema, converted_tensors = _convert_symmetric_int4_in_expert_batches(
+            converted_weight_schema, converted_tensors
+        )
 
     converted_input_schema, input_tensors = input_schema.convert_humming(
         tensors=tensors,
