@@ -21,6 +21,7 @@ from __future__ import annotations
 import functools
 from typing import TYPE_CHECKING
 
+from vllm.parser.abstract_parser import DelegatingParser
 from vllm.parser.engine.events import EventType
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.engine.parser_engine_config import (
@@ -120,3 +121,11 @@ class RippleParser(ParserEngine):
         # The thinking budget matches this as token ids. The template's leading
         # newline merges into the previous token, so leave it out.
         return THINK_END + "\n"
+
+
+
+class RippleChatParser(DelegatingParser):
+    def _prompt_check_applies(self) -> bool:
+        # Ripple may open a reasoning block in its generated reply even
+        # when the prompt is already ready for a direct structured answer.
+        return False

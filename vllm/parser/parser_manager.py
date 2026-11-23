@@ -261,6 +261,19 @@ class ParserManager:
 
             return _MiniCPMVParser
 
+        if reasoning_parser_name == "ripple":
+            from vllm.parser.ripple import RippleChatParser
+
+            r_cls = reasoning_parser_cls
+            t_cls = tool_parser_cls
+
+            class _RippleChatParser(RippleChatParser):
+                reasoning_parser_cls = r_cls
+                tool_parser_cls = t_cls
+                tool_strict_level = strict_level
+
+            return _RippleChatParser
+
         from vllm.parser.abstract_parser import DelegatingParser
 
         r_cls = reasoning_parser_cls
