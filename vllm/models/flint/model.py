@@ -314,8 +314,12 @@ class FlintAttention(nn.Module):
             FlashInferTrtllmAPIDecode,
         )
 
+        from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
+
         impl = self.attn.impl
-        assert isinstance(impl, FlashInferImpl), "Flint requires FlashInfer attention"
+        self._flint_manages_cache = isinstance(impl, FlashInferImpl)
+        if not self._flint_manages_cache and not isinstance(impl, TritonAttentionImpl):
+            raise ValueError("Flint requires sink-aware FlashInfer or Triton attention")
         self._metadata_cls = FlashInferMetadata
         self._decode_cls = FlashInferTrtllmAPIDecode
         assert get_current_vllm_config().model_config.dtype == torch.bfloat16
@@ -323,7 +327,7 @@ class FlintAttention(nn.Module):
         assert impl.kv_sharing_target_layer_name is None
         self.impl = impl
         # Flint decode attention and the fused low-latency decode path.
-        self.flint_decode = _flint_kernels(quant_config)
+        self.flint_decode = self._flint_manages_cache and _flint_kernels(quant_config)
         # Largest pure-decode batch served by the Flint kernel; beyond it
         # FlashInfer is faster on the full-attention layers at long context.
         self.max_decode_batch = 64 if is_sliding else 8
@@ -337,7 +341,10 @@ class FlintAttention(nn.Module):
         self, positions: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
-        k_cache, v_cache, layer_slots = self._cache_views()
+        if self._flint_manages_cache:
+            k_cache, v_cache, layer_slots = self._cache_views()
+        else:
+            k_cache = v_cache = layer_slots = None
         plan = self._decode_plan() if self.flint_decode else None
         q = qk_norm_rope_cache(
             qkv,
@@ -356,6 +363,13 @@ class FlintAttention(nn.Module):
             # reading q / K / V, so it may start its prologue early.
             launch_dependents=plan is not None,
         )
+        if not self._flint_manages_cache:
+            _, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            # The same fused operation normalized K in-place. Let Attention
+            # write this K and the original V in its own cache layout.
+            attn_output = self.attn(q, k, v)
+            output, _ = self.o_proj(attn_output)
+            return output
         num_tokens = qkv.shape[0]
         attn_output = torch.empty_like(q)
         if plan is not None:
