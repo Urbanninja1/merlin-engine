@@ -22,6 +22,9 @@ def _is_supported_kv_cache_dtype(kv_cache_dtype: str) -> bool:
         or is_quantized_kv_cache(kv_cache_dtype)
     ):
         return False
+    if kv_cache_dtype == "fp8_e5m2" and current_platform.is_cuda():
+        if current_platform.is_device_capability(86):
+            return True
     if kv_cache_dtype.startswith("fp8"):
         return current_platform.has_device_capability(89) or current_platform.is_xpu()
     if kv_cache_dtype == "bfloat16":
@@ -420,11 +423,13 @@ def triton_reshape_and_cache_flash(
         f"on this device: an FP8 KV cache needs native fp8e4nv (SM89+). Use "
         f"--kv-cache-dtype bfloat16 (or float16 on SM75)."
     )
-    kv_cache_torch_dtype = (
-        current_platform.fp8_dtype()
-        if is_quantized_kv_cache(kv_cache_dtype)
-        else key_cache.dtype
-    )
+    kv_cache_torch_dtype = key_cache.dtype
+    if is_quantized_kv_cache(kv_cache_dtype):
+        ampere_e5m2 = (kv_cache_dtype == "fp8_e5m2" and current_platform.is_cuda()
+                       and current_platform.is_device_capability(86))
+        kv_cache_torch_dtype = (
+            torch.float8_e5m2 if ampere_e5m2 else current_platform.fp8_dtype()
+        )
 
     if key_cache.dtype != kv_cache_torch_dtype and is_quantized_kv_cache(
         kv_cache_dtype

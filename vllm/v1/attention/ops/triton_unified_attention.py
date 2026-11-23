@@ -1013,6 +1013,15 @@ def unified_attention(
     if tuned_large_head:
         TILE_SIZE_PREFILL = 128
 
+    # SM86 has about 99 KiB of shared memory per block. With BF16 queries
+    # and E5M2 KV, smaller tiles and one pipeline stage preserve the
+    # full attention mask and fit the 512-wide Gemma attention heads.
+    if k.dtype == torch.float8_e5m2 and current_platform.is_cuda():
+        if current_platform.is_device_capability(86):
+            TILE_SIZE_PREFILL = min(16, TILE_SIZE_PREFILL)
+            TILE_SIZE_DECODE = min(16, TILE_SIZE_DECODE)
+            launch_num_stages = 1
+
     # USE_TD requires BLOCK_SIZE % TILE_SIZE == 0 (enforced by a
     # ``tl.static_assert`` in the kernel).  The default prefill tile
     # size (32) is larger than a common ``block_size=16``, so clamp it

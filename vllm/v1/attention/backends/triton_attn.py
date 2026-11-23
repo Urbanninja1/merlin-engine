@@ -507,12 +507,14 @@ class TritonAttentionImpl(AttentionImpl):
         else:
             self.sliding_window = (sliding_window - 1, 0)
         self.kv_cache_dtype = kv_cache_dtype
+        ampere_e5m2 = (kv_cache_dtype == "fp8_e5m2" and current_platform.is_cuda()
+                       and current_platform.is_device_capability(86))
         if current_platform.is_cuda():
             cap = current_platform.get_device_capability()
             cap_str = cap.as_version_str() if cap is not None else "unknown"
             dev = current_platform.get_device_name()
             if self.kv_cache_dtype.startswith("fp8") and not (
-                current_platform.has_device_capability(89)
+                ampere_e5m2 or current_platform.has_device_capability(89)
             ):
                 suggested = (
                     "float16" if (cap is None or cap.to_int() < 80) else "bfloat16"
@@ -539,7 +541,7 @@ class TritonAttentionImpl(AttentionImpl):
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
 
         self.attn_type = attn_type
-        self.fp8_dtype = current_platform.fp8_dtype()
+        self.fp8_dtype = torch.float8_e5m2 if ampere_e5m2 else current_platform.fp8_dtype()
 
         self.sinks = sinks
         if sinks is not None:
@@ -550,7 +552,7 @@ class TritonAttentionImpl(AttentionImpl):
             )
         self.use_alibi_sqrt = use_alibi_sqrt
         self.chunk_lookback = chunk_lookback
-        self.supports_quant_query_input = current_platform.is_cuda()
+        self.supports_quant_query_input = current_platform.is_cuda() and not ampere_e5m2
         if current_platform.is_rocm():
             # Enable GPUs with fp8 MMA support
             from vllm.platforms.rocm import on_gfx11, on_gfx90a
