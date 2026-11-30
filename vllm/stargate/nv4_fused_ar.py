@@ -20,7 +20,7 @@ from vllm.stargate import env_flag
 
 logger = init_logger(__name__)
 
-NV4_MAX_TOKENS = int(os.environ.get("STARGATE_NV4_MAX_TOKENS", "256"))
+NV4_MAX_TOKENS = int(os.environ.get("STARGATE_NV4_MAX_TOKENS", "64"))
 
 
 def nv4_fused_ar_enabled() -> bool:

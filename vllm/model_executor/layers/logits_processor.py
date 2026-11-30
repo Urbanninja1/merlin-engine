@@ -196,9 +196,12 @@ class LogitsProcessor(PluggableLayer):
         # Remove paddings in vocab (if any).
         if logits is not None:
             logits = logits[..., : self.org_vocab_size]
-            from vllm.stargate.head4r import maybe_apply_head4r
+            if getattr(self, "_stargate_head4r_target", False) and (
+                lm_head.tp_size == 1 or self.use_all_gather
+            ):
+                from vllm.stargate.head4r import maybe_apply_head4r
 
-            logits = maybe_apply_head4r(logits, hidden_states)
+                logits = maybe_apply_head4r(logits, hidden_states)
         return logits
 
     def get_top_tokens(

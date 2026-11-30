@@ -63,12 +63,6 @@ class FastLoRALayerMeta:
         self.num_slices = len(lora_a_stacked)
         self.max_loras = int(lora_a_stacked[0].shape[0])
         self.max_rank = int(lora_a_stacked[0].shape[2])
-        self.a_ptrs = torch.tensor(
-            [t.data_ptr() for t in lora_a_stacked], dtype=torch.int64, device=device
-        )
-        self.b_ptrs = torch.tensor(
-            [t.data_ptr() for t in lora_b_stacked], dtype=torch.int64, device=device
-        )
         offsets: list[int] = []
         acc = 0
         for w in output_slices:
@@ -76,12 +70,22 @@ class FastLoRALayerMeta:
             acc += int(w)
         self.offsets_cpu = tuple(offsets)
         self.widths_cpu = tuple(int(w) for w in output_slices)
-        self.offsets = torch.tensor(offsets, dtype=torch.int32, device=device)
-        self.widths = torch.tensor(self.widths_cpu, dtype=torch.int32, device=device)
-        # [S * max_loras] int32: exact active rank per (slice, slot); 0 = untargeted!
-        self.slot_ranks = torch.zeros(
-            self.num_slices * self.max_loras, dtype=torch.int32, device=device
-        )
+        # Allocate metadata as normal tensors (NOT inference tensors) so runtime
+        # /v1/load_lora_adapter hot-swaps outside torch.inference_mode() can update
+        # slot_ranks in-place while preserving fixed CUDA-graph addresses.
+        with torch.inference_mode(False):
+            self.a_ptrs = torch.tensor(
+                [t.data_ptr() for t in lora_a_stacked], dtype=torch.int64, device=device
+            )
+            self.b_ptrs = torch.tensor(
+                [t.data_ptr() for t in lora_b_stacked], dtype=torch.int64, device=device
+            )
+            self.offsets = torch.tensor(offsets, dtype=torch.int32, device=device)
+            self.widths = torch.tensor(self.widths_cpu, dtype=torch.int32, device=device)
+            # [S * max_loras] int32: exact active rank per (slice, slot); 0 = untargeted!
+            self.slot_ranks = torch.zeros(
+                self.num_slices * self.max_loras, dtype=torch.int32, device=device
+            )
         self._slot_ranks_cpu = [0] * (self.num_slices * self.max_loras)
         _LAYER_REGISTRY[self.layer_id] = self
 
@@ -90,9 +94,10 @@ class FastLoRALayerMeta:
             return
         for s in range(self.num_slices):
             self._slot_ranks_cpu[s * self.max_loras + slot] = 0
-        self.slot_ranks.copy_(
-            torch.tensor(self._slot_ranks_cpu, dtype=torch.int32), non_blocking=True
-        )
+        with torch.inference_mode(False), torch.no_grad():
+            self.slot_ranks.copy_(
+                torch.tensor(self._slot_ranks_cpu, dtype=torch.int32), non_blocking=True
+            )
 
     def set_slot_ranks(self, slot: int, ranks_per_slice: list[int]) -> None:
         if slot < 0 or slot >= self.max_loras:
@@ -102,9 +107,10 @@ class FastLoRALayerMeta:
             self._slot_ranks_cpu[s * self.max_loras + slot] = max(
                 0, min(r, self.max_rank)
             )
-        self.slot_ranks.copy_(
-            torch.tensor(self._slot_ranks_cpu, dtype=torch.int32), non_blocking=True
-        )
+        with torch.inference_mode(False), torch.no_grad():
+            self.slot_ranks.copy_(
+                torch.tensor(self._slot_ranks_cpu, dtype=torch.int32), non_blocking=True
+            )
 
 
 @torch.library.custom_op(
@@ -228,7 +234,8 @@ def _get_mid_buf(
     buf = getattr(wrapper, "_stargate_lora_mid_buf", None)
     needed = max(4, num_slices) * FAST_LORA_MAX_M * max_rank
     if buf is None or buf.numel() < needed or buf.device != device:
-        buf = torch.empty((needed,), dtype=torch.float32, device=device)
+        with torch.inference_mode(False):
+            buf = torch.empty((needed,), dtype=torch.float32, device=device)
         wrapper._stargate_lora_mid_buf = buf
     return buf
 

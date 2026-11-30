@@ -291,3 +291,19 @@ def test_lm_head_dtype_and_device_quantized_head():
     dtype, dev = lm_head_dtype_and_device(_FakeQuantLMHead())
     assert dtype == torch.bfloat16
     assert dev == torch.device("cpu")
+
+
+def test_fast_lora_meta_inference_mode_update():
+    from vllm.stargate.fast_lora import FastLoRALayerMeta
+
+    la = (torch.zeros(2, 1, 8, 16, dtype=torch.bfloat16),)
+    lb = (torch.zeros(2, 1, 32, 8, dtype=torch.bfloat16),)
+    # Simulate creation inside torch.inference_mode() (as happens during model forward/capture)
+    with torch.inference_mode(True):
+        meta = FastLoRALayerMeta(la, lb, (32,))
+    # Runtime /v1/load_lora_adapter mutates slot_ranks OUTSIDE inference_mode()
+    meta.reset_slot(0)
+    meta.set_slot_ranks(0, [4])
+    assert meta.slot_ranks.tolist() == [4, 0]
+    meta.reset_slot(0)
+    assert meta.slot_ranks.tolist() == [0, 0]

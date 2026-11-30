@@ -2266,6 +2266,9 @@ def _build_27b(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
             lora_flags += ["--lora-modules", *lora_modules.split()]
         if "KV_BYTES" not in environ_in:
             kv_bytes = "auto"
+    max_logprobs = _int_knob(env, "STARGATE_MAX_LOGPROBS", True, None, 2)
+    if max_logprobs is not None:
+        extra_flags += ["--max-logprobs", max_logprobs]
     default_gpu_mem_util = (
         "0.88" if (lora_flags and kv_bytes == "auto") else "0.96"
     )

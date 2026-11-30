@@ -370,6 +370,7 @@ class Qwen3_5ForCausalLMBase(
             self.lm_head = PPMissingLayer()
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        self.logits_processor._stargate_head4r_target = True
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )

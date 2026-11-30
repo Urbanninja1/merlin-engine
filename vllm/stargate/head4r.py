@@ -148,7 +148,12 @@ def maybe_apply_head4r(
         return logits
 
     k = min(_STATE.k, vocab_size)
-    topk_ids = torch.topk(logits, k, dim=-1).indices  # [N, K] int64
+    try:
+        from vllm.model_executor.layers.logits_processor import _topk
+
+        topk_ids = _topk(logits, k)[1].to(torch.int64)  # [N, K] int64 (FlashInfer radix top-k)
+    except Exception:  # noqa: BLE001
+        topk_ids = torch.topk(logits, k, dim=-1).indices  # [N, K] int64
 
     if include_force_tokens and _STATE.force_tokens_gpu is not None and _STATE.force_tokens_gpu.numel() > 0:
         force_rep = _STATE.force_tokens_gpu.unsqueeze(0).expand(n_rows, -1)

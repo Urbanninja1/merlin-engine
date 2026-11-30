@@ -133,6 +133,9 @@ class LogitsProcessorWithLoRA(BaseLayerWithLoRA):
     def reset_lora(self, index: int):
         self.lora_a_stacked[index] = 0
         self.lora_b_stacked[index] = 0
+        slots = getattr(self, "_stargate_lm_head_slots", None)
+        if slots is not None:
+            slots.discard(index)
 
     def set_lora(
         self,
@@ -149,6 +152,11 @@ class LogitsProcessorWithLoRA(BaseLayerWithLoRA):
         self.lora_b_stacked[index, 0, : lora_b.shape[0], : lora_b.shape[1]].copy_(
             lora_b, non_blocking=True
         )
+        slots = getattr(self, "_stargate_lm_head_slots", None)
+        if slots is None:
+            slots = set()
+            self._stargate_lm_head_slots = slots
+        slots.add(index)
 
     def _get_logits(
         self,
@@ -204,8 +212,8 @@ class LogitsProcessorWithLoRA(BaseLayerWithLoRA):
         from vllm.stargate.head4r import head4r_enabled, maybe_apply_head4r
 
         use_head4r = head4r_enabled()
-        has_lora_logits = not bool(
-            self.punica_wrapper.prompt_mapping_meta.no_lora_flag_cpu[0]
+        has_lora_logits = bool(getattr(self, "_stargate_lm_head_slots", None)) and (
+            not bool(self.punica_wrapper.prompt_mapping_meta.no_lora_flag_cpu[0])
         )
         pre_lora_logits = (
             logits[:, : self.base_layer.vocab_size].clone()
@@ -213,12 +221,12 @@ class LogitsProcessorWithLoRA(BaseLayerWithLoRA):
             else None
         )
 
-        lora_output: torch.Tensor | None = self.punica_wrapper.add_lora_logits(
-            logits, hidden_states, self.lora_a_stacked, self.lora_b_stacked, 1.0
-        )
-
-        if not current_platform.can_update_inplace():
-            logits = lora_output
+        if has_lora_logits:
+            lora_output: torch.Tensor | None = self.punica_wrapper.add_lora_logits(
+                logits, hidden_states, self.lora_a_stacked, self.lora_b_stacked, 1.0
+            )
+            if not current_platform.can_update_inplace():
+                logits = lora_output
 
         # Remove paddings in vocab (if any).
         logits = logits[:, : self.base_layer.vocab_size]
