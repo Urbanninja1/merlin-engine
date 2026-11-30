@@ -2111,19 +2111,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             from vllm.stargate.gdn_fastpath import maybe_run_gdn_short_prefill
 
             short_out = maybe_run_gdn_short_prefill(
-                A_log=self.A_log,
-                a_prefill=a_prefill,
-                b_prefill=b_prefill,
-                dt_bias=self.dt_bias,
                 query_non_spec=query_non_spec,
                 key_non_spec=key_non_spec,
                 value_non_spec=value_non_spec,
+                g_non_spec=g_non_spec,
+                beta_non_spec=beta_non_spec,
                 ssm_state=ssm_state,
                 prefill_state_indices=prefill_state_indices,
                 prefill_has_initial_state=prefill_has_initial_state,
                 prefill_query_start_loc=attn_metadata.prefill_query_start_loc,
                 checkpoint_plan=plan,
-                recurrent_fn=fused_sigmoid_gating_delta_rule_update,
             )
             if short_out is not None:
                 core_attn_out_non_spec = short_out
