@@ -285,6 +285,10 @@ class Qwen3_5Model(Qwen3NextModel):
             self.norm = PPMissingLayer()
 
         self.aux_hidden_state_layers: tuple[int, ...] = ()
+        if config.model_type == "qwen3_5_text":
+            from vllm.stargate.nv4_fused_ar import maybe_enable_nv4_fused_model
+
+            maybe_enable_nv4_fused_model(self)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # FSE must match construction (Qwen3NextSparseMoeBlock): reroute the

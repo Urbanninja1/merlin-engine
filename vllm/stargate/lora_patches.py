@@ -125,6 +125,8 @@ def apply_in_proj_ba_splitk_with_lora(
 
     ba = torch.ops.vllm.gdn_ba_splitk(hidden_states, base.weight)
     if base is not proj:
+        from vllm.stargate.fast_lora import ensure_fast_lora_meta
+
         original_shape = ba.shape if ba.ndim == 3 else None
         x_2d = hidden_states.flatten(0, 1) if hidden_states.ndim == 3 else hidden_states
         ba_2d = ba.flatten(0, 1) if ba.ndim == 3 else ba
@@ -135,6 +137,7 @@ def apply_in_proj_ba_splitk_with_lora(
             proj.lora_b_stacked,
             1.0,
             proj.output_slices,
+            stargate_layer_meta=ensure_fast_lora_meta(proj),
         )
         if lora_out is not None and lora_out is not ba_2d:
             ba_2d = lora_out

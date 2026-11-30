@@ -263,6 +263,18 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             (len(output_slices), x.size(0), r), dtype=torch.float32, device=x.device
         )
         add_inputs = kwargs.pop("add_inputs", True)
+        stargate_layer_meta = kwargs.pop("stargate_layer_meta", None)
+        from vllm.stargate.fast_lora import maybe_add_lora_linear_fast
+
+        if maybe_add_lora_linear_fast(
+            self,
+            y,
+            x,
+            scale,
+            add_inputs=add_inputs,
+            layer_meta=stargate_layer_meta,
+        ):
+            return
         self.add_shrink(
             buffer,  # type: ignore
             x,

@@ -26,7 +26,7 @@ def gdn_short_prefill_enabled() -> bool:
 
 
 def gdn_short_prefill_max_tokens() -> int:
-    return int(os.environ.get("STARGATE_GDN_SHORT_PREFILL_MAX", "256"))
+    return int(os.environ.get("STARGATE_GDN_SHORT_PREFILL_MAX", "192"))
 
 
 @triton.jit

@@ -158,6 +158,9 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
         for s_index in range(self.n_slices):
             self.lora_a_stacked[s_index][index] = 0
             self.lora_b_stacked[s_index][index] = 0
+        from vllm.stargate.fast_lora import record_reset_lora
+
+        record_reset_lora(self, index)
 
     def set_lora(
         self,
@@ -186,6 +189,9 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
         self.lora_b_stacked[0][index, 0, : lora_b.shape[0], : lora_b.shape[1]].copy_(
             lora_b, non_blocking=True
         )
+        from vllm.stargate.fast_lora import record_set_lora
+
+        record_set_lora(self, index, lora_a)
 
     def _get_quant_method(self) -> QuantizeMethodBase:
         quant_method = self.base_layer.quant_method
@@ -228,8 +234,16 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             output = output.flatten(0, 1)
             x = x.flatten(0, 1)
 
+        from vllm.stargate.fast_lora import ensure_fast_lora_meta
+
         lora_output: torch.Tensor | None = self.punica_wrapper.add_lora_linear(
-            output, x, self.lora_a_stacked, self.lora_b_stacked, 1.0, self.output_slices
+            output,
+            x,
+            self.lora_a_stacked,
+            self.lora_b_stacked,
+            1.0,
+            self.output_slices,
+            stargate_layer_meta=ensure_fast_lora_meta(self),
         )
         if not current_platform.can_update_inplace():
             output = lora_output

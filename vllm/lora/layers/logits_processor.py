@@ -201,6 +201,18 @@ class LogitsProcessorWithLoRA(BaseLayerWithLoRA):
             # token_id: [0, 1, 2, 3, 4, 5, -1, -1]
             logits = logits[:, self.sharded_to_full_mapping_gpu]
 
+        from vllm.stargate.head4r import head4r_enabled, maybe_apply_head4r
+
+        use_head4r = head4r_enabled()
+        has_lora_logits = not bool(
+            self.punica_wrapper.prompt_mapping_meta.no_lora_flag_cpu[0]
+        )
+        pre_lora_logits = (
+            logits[:, : self.base_layer.vocab_size].clone()
+            if (use_head4r and has_lora_logits)
+            else None
+        )
+
         lora_output: torch.Tensor | None = self.punica_wrapper.add_lora_logits(
             logits, hidden_states, self.lora_a_stacked, self.lora_b_stacked, 1.0
         )
@@ -210,6 +222,13 @@ class LogitsProcessorWithLoRA(BaseLayerWithLoRA):
 
         # Remove paddings in vocab (if any).
         logits = logits[:, : self.base_layer.vocab_size]
+        if use_head4r:
+            logits = maybe_apply_head4r(
+                logits,
+                hidden_states,
+                pre_lora_logits=pre_lora_logits,
+                include_force_tokens=has_lora_logits,
+            )
         return logits
 
     def forward(self, *args, **kwargs):

@@ -259,7 +259,7 @@ def test_unwrap_lora_base_layer_and_ba_splitk_with_lora(monkeypatch):
     wrapper.lora_b_stacked = (torch.randn(1, 1, 48, 4), torch.randn(1, 1, 48, 4))
     wrapper.output_slices = (48, 48)
 
-    def fake_add_lora(y, x, la, lb, scale, slices):
+    def fake_add_lora(y, x, la, lb, scale, slices, **kwargs):
         called["lora"] += 1
         y[:, :48] += (x @ la[0][0, 0].T) @ lb[0][0, 0].T
         y[:, 48:] += (x @ la[1][0, 0].T) @ lb[1][0, 0].T
