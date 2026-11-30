@@ -27,6 +27,31 @@ def suffix_draft_enabled() -> bool:
     return env_flag("STARGATE_SUFFIX_DRAFT", default=False)
 
 
+def suffix_skip_mtp_enabled() -> bool:
+    return env_flag("STARGATE_SUFFIX_SKIP_MTP", default=False)
+
+
+def suffix_max_k() -> int:
+    return max(1, int(os.environ.get("STARGATE_SUFFIX_MAX_K", "8")))
+
+
+def mtp_max_k(default: int = 4) -> int:
+    return max(1, int(os.environ.get("STARGATE_MTP_MAX_K", str(default))))
+
+
+def batch_suffix_max_k(batch_size: int, spec_max_k: int) -> int:
+    """Batch-adaptive suffix depth cap: up to K=8 at B<=2, shrinking cleanly at high B."""
+    b = max(1, int(batch_size))
+    cap = min(max(1, int(spec_max_k)), suffix_max_k())
+    if b <= 2:
+        return cap
+    if b <= 4:
+        return min(cap, 4)
+    if b <= 8:
+        return min(cap, 2)
+    return 1
+
+
 def adaptive_k_schedule(max_k: int = 4) -> list[list[int]]:
     """Batch-size adaptive draft depth schedule for 2x3090 TP=2 Qwen 3.8 27B.
 
@@ -142,25 +167,17 @@ class StargateSuffixCache:
         for rid in stale:
             self._indices.pop(rid, None)
 
-    def refine_draft_tokens(
+    def refine_draft_tokens_with_status(
         self,
         req_id: str,
         all_token_ids: list[int],
         mtp_tokens: list[int],
         max_len: int,
-    ) -> list[int]:
-        """Combine suffix continuation with MTP drafts (never exceeding `max_len`).
-
-        Strategy:
-          1. If `all_token_ids` has a strong exact suffix match (`match_len >= override_match`
-             and continuation `>= 2` tokens), prefer the suffix tokens (LoRA-agnostic
-             and ideal for code edits, JSON schemas, and prompt quoting).
-          2. Else if `mtp_tokens` has fewer than `max_len` valid tokens, try extending
-             `all_token_ids + valid_mtp` via suffix matching to fill up to `max_len`.
-          3. Otherwise keep `mtp_tokens` unchanged.
-        """
+    ) -> tuple[list[int], bool]:
+        """Combine suffix continuation with MTP drafts and report whether a strong
+        multi-token suffix streak is active (allowing optional MTP skip)."""
         if max_len <= 0:
-            return mtp_tokens
+            return mtp_tokens, False
         idx = self._get(req_id)
         match_len, cand = idx.match(
             all_token_ids, max_spec=max_len, min_match=self.min_match
@@ -168,11 +185,8 @@ class StargateSuffixCache:
         valid_mtp = [t for t in mtp_tokens if t >= 0]
 
         if match_len >= self.override_match and len(cand) >= 2:
-            # Strong exact suffix hit: use suffix continuation up to max_len.
-            if len(cand) >= max_len:
-                return cand[:max_len]
-            # Keep exact suffix prefix; do not stitch unrelated MTP tokens after it.
-            return cand
+            strong_streak = match_len >= 6 and len(cand) >= min(6, max_len)
+            return cand[:max_len], strong_streak
 
         if len(valid_mtp) < max_len and valid_mtp:
             ext_tokens = all_token_ids + valid_mtp
@@ -180,9 +194,43 @@ class StargateSuffixCache:
                 ext_tokens, max_spec=max_len - len(valid_mtp), min_match=self.min_match
             )
             if ext_match >= self.min_match and ext_cand:
-                return (valid_mtp + ext_cand)[:max_len]
+                return (valid_mtp + ext_cand)[:max_len], False
 
-        return mtp_tokens
+        return mtp_tokens, False
+
+    def refine_draft_tokens(
+        self,
+        req_id: str,
+        all_token_ids: list[int],
+        mtp_tokens: list[int],
+        max_len: int,
+    ) -> list[int]:
+        tokens, _ = self.refine_draft_tokens_with_status(
+            req_id, all_token_ids, mtp_tokens, max_len
+        )
+        return tokens
+
+
+def should_skip_mtp_for_suffix_batch(
+    scheduler: Any,
+    num_scheduled_tokens: dict[str, int],
+) -> bool:
+    """Return True when every scheduled decode request is in an active strong suffix streak."""
+    if not (suffix_draft_enabled() and suffix_skip_mtp_enabled()):
+        return False
+    n_reqs = len(num_scheduled_tokens)
+    if n_reqs == 0 or n_reqs > 2:
+        return False
+    spec_cfg = getattr(scheduler.vllm_config, "speculative_config", None)
+    if spec_cfg is None or getattr(spec_cfg, "draft_sample_method", "greedy") != "greedy":
+        return False
+    for rid in num_scheduled_tokens:
+        req = scheduler.requests.get(rid)
+        if req is None or not getattr(req, "_stargate_suffix_hot", False):
+            return False
+        if getattr(req, "num_computed_tokens", 0) < getattr(req, "num_prompt_tokens", 1):
+            return False
+    return True
 
 
 def maybe_apply_suffix_draft(
@@ -191,8 +239,8 @@ def maybe_apply_suffix_draft(
     spec_token_ids: list[int],
     max_len: int,
 ) -> list[int]:
-    """Scheduler hook: refine `spec_token_ids` with Suffix matching when enabled
-    and lossless (greedy draft sampling, no draft_logits dependency).
+    """Scheduler hook: refine `spec_token_ids` with Suffix matching (up to K=8 at B<=2)
+    and track suffix-hot streaks for optional MTP bypass.
     """
     if not suffix_draft_enabled():
         return spec_token_ids
@@ -205,10 +253,16 @@ def maybe_apply_suffix_draft(
         scheduler._stargate_suffix_cache = cache
     all_ids = getattr(request, "all_token_ids", None)
     if not all_ids:
+        request._stargate_suffix_hot = False
         return spec_token_ids
-    return cache.refine_draft_tokens(
-        request.request_id, list(all_ids), list(spec_token_ids), max_len
+
+    running_len = len(getattr(scheduler, "running", ())) or 1
+    eff_max = batch_suffix_max_k(running_len, max_len)
+    out_tokens, is_hot = cache.refine_draft_tokens_with_status(
+        request.request_id, list(all_ids), list(spec_token_ids), eff_max
     )
+    request._stargate_suffix_hot = is_hot
+    return out_tokens
 
 
 def maybe_apply_gpu_suffix_draft(
