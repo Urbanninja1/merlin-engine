@@ -32,7 +32,8 @@ def get_lora_capture_cases(
         specialize = getattr(lora_config, "specialize_active_lora", False)
         captured = get_captured_lora_counts(lora_config.max_loras, specialize)
         return [0] + [c for c in captured if c > 0]
-    return [0, lora_config.max_loras + 1]
+    # Single unified LoRA-enabled graph set (saves ~0.7-0.9 GiB VRAM on 24 GB cards).
+    return [lora_config.max_loras + 1]
 
 
 def get_num_active_loras_for_dispatch(

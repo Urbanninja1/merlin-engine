@@ -268,7 +268,11 @@ class CudaGraphManager:
 
     def _resolve_effective_loras(self, num_active_loras: int) -> int:
         """Map an actual active-LoRA count to its captured graph case."""
-        if num_active_loras <= 0 or not self._lora_dispatch_map:
+        if not self._lora_dispatch_map:
+            return num_active_loras
+        if num_active_loras <= 0:
+            if 0 not in self.lora_capture_cases and self._max_lora_case > 0:
+                return self._max_lora_case
             return num_active_loras
         # Counts above the largest captured case clamp to it.
         return self._lora_dispatch_map.get(num_active_loras, self._max_lora_case)
@@ -321,6 +325,8 @@ class CudaGraphManager:
         # draft tokens. The scheduler might use a smaller number so we need
         # to capture graphs for all possible values during decode.
         speculative_config = self.vllm_config.speculative_config
+        dense_schedule: list[int] | None = None
+        num_new_sampled_per_step = 1
         if (
             speculative_config
             and speculative_config.uses_dynamic_speculative_decoding()
@@ -329,7 +335,7 @@ class CudaGraphManager:
             # decode_query_len = num_speculative_steps + num_new_sampled_tokens
             # _per_step. Recover num_new_sampled_tokens_per_step
             # from the values the manager already has.
-            num_new_sampled_tokens_per_step = (
+            num_new_sampled_per_step = (
                 self.decode_query_len - self.vllm_config.num_speculative_tokens
             )
             dense_schedule = build_dynamic_sd_schedule_lookup(
@@ -339,7 +345,7 @@ class CudaGraphManager:
             )
             decode_query_lens = sorted(
                 {
-                    num_spec + num_new_sampled_tokens_per_step
+                    num_spec + num_new_sampled_per_step
                     for num_spec in dense_schedule[1:]
                 }
             )
@@ -376,6 +382,29 @@ class CudaGraphManager:
                         or rounded_num_reqs > self.max_num_reqs
                     ):
                         continue
+
+                    if dense_schedule is not None:
+                        # Prune unreachable (batch_size, query_len) pairs outside the
+                        # active adaptive MTP + suffix schedule to save CUDA graph VRAM.
+                        allowed_q = {
+                            dense_schedule[rounded_num_reqs] + num_new_sampled_per_step,
+                            num_new_sampled_per_step,
+                        }
+                        from vllm.stargate.spec_draft import (
+                            batch_suffix_max_k,
+                            suffix_draft_enabled,
+                        )
+
+                        if suffix_draft_enabled():
+                            allowed_q.add(
+                                batch_suffix_max_k(
+                                    rounded_num_reqs,
+                                    self.vllm_config.num_speculative_tokens,
+                                )
+                                + num_new_sampled_per_step
+                            )
+                        if decode_query_len not in allowed_q:
+                            continue
 
                     desc = BatchExecutionDescriptor(
                         cg_mode=decode_mode,
