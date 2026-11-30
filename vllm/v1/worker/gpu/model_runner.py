@@ -618,6 +618,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.model = self.load_lora_model(
                     self.model, self.vllm_config, self.device
                 )
+                from vllm.stargate.fast_lora import preinit_fast_lora_model
+
+                preinit_fast_lora_model(self.model)
 
             if self.use_aux_hidden_state_outputs:
                 assert self.speculative_config is not None

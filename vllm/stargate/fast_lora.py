@@ -197,6 +197,8 @@ def ensure_fast_lora_meta(layer: Any) -> FastLoRALayerMeta | None:
     meta = getattr(layer, "_stargate_fast_lora_meta", None)
     if meta is not None:
         return meta
+    if torch.compiler.is_compiling():
+        return None
     la = getattr(layer, "lora_a_stacked", None)
     lb = getattr(layer, "lora_b_stacked", None)
     slices = getattr(layer, "output_slices", None)
@@ -207,6 +209,24 @@ def ensure_fast_lora_meta(layer: Any) -> FastLoRALayerMeta | None:
     meta = FastLoRALayerMeta(la, lb, slices)
     layer._stargate_fast_lora_meta = meta
     return meta
+
+
+def preinit_fast_lora_model(model: Any) -> int:
+    """Eagerly create FastLoRALayerMeta & mid_buf BEFORE torch.compile traces the model."""
+    if not fast_lora_enabled():
+        return 0
+    count = 0
+    for mod in model.modules():
+        if hasattr(mod, "lora_a_stacked") and hasattr(mod, "output_slices"):
+            meta = ensure_fast_lora_meta(mod)
+            if meta is not None:
+                count += 1
+                pw = getattr(mod, "punica_wrapper", None)
+                if pw is not None:
+                    _get_mid_buf(pw, meta.num_slices, meta.max_rank, meta.a_ptrs.device)
+    if count:
+        logger.info("fast_lora: pre-initialized %d rank-aware sm_86 LoRA layers", count)
+    return count
 
 
 def record_reset_lora(layer: Any, slot: int) -> None:
