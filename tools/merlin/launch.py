@@ -2251,7 +2251,7 @@ def _build_27b(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         max_loras = _int_knob(env, "STARGATE_MAX_LORAS", True, "2", 2)
         max_cpu_loras = _int_knob(env, "STARGATE_MAX_CPU_LORAS", True, "8", 2)
         max_lora_rank = _int_knob(env, "STARGATE_MAX_LORA_RANK", True, "96", 2)
-        env["VLLM_LORA_ENABLE_DUAL_STREAM"] = _knob(env, "VLLM_LORA_ENABLE_DUAL_STREAM", "1", True)
+        env["VLLM_LORA_ENABLE_DUAL_STREAM"] = _knob(env, "VLLM_LORA_ENABLE_DUAL_STREAM", "0", True)
         env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = _knob(env, "VLLM_ALLOW_RUNTIME_LORA_UPDATING", "1", True)
         env["VLLM_HOST_EMBED_TABLE"] = _knob(env, "VLLM_HOST_EMBED_TABLE", "1", True)
         lora_flags += [

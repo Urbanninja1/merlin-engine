@@ -138,11 +138,14 @@ def from_layer_logits_processor(
     lora_config: LoRAConfig,
     model_config: PreTrainedConfig | None = None,
 ) -> LogitsProcessorWithLoRA:
+    from vllm.stargate.lora_patches import lm_head_dtype_and_device
+
+    lm_dtype, lm_device = lm_head_dtype_and_device(lm_head, lora_config)
     ret = LogitsProcessorWithLoRA(
         layer,
         lm_head.embedding_dim,
-        lm_head.weight.dtype,
-        lm_head.weight.device,
+        lm_dtype,
+        lm_device,
         lm_head.get_sharded_to_full_mapping(),
     )
     ret.create_lora_weights(max_loras, lora_config, model_config)

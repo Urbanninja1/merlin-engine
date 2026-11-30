@@ -276,3 +276,18 @@ def test_unwrap_lora_base_layer_and_ba_splitk_with_lora(monkeypatch):
     ref[:, 48:] += (x @ wrapper.lora_a_stacked[1][0, 0].T) @ wrapper.lora_b_stacked[1][0, 0].T
     assert called == {"splitk": 1, "lora": 1}
     assert torch.allclose(out, ref, atol=1e-5)
+
+
+def test_lm_head_dtype_and_device_quantized_head():
+    from vllm.stargate.lora_patches import lm_head_dtype_and_device
+
+    class _FakeQuantLMHead(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.params_dtype = torch.bfloat16
+            self.register_buffer("weight_packed", torch.zeros(16, 8, dtype=torch.int32))
+            self.register_buffer("weight_scale", torch.ones(16, 1, dtype=torch.bfloat16))
+
+    dtype, dev = lm_head_dtype_and_device(_FakeQuantLMHead())
+    assert dtype == torch.bfloat16
+    assert dev == torch.device("cpu")

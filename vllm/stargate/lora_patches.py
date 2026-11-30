@@ -57,6 +57,44 @@ def unwrap_lora_base_layer(mod: Any) -> Any:
     return getattr(mod, "base_layer", mod)
 
 
+def lm_head_dtype_and_device(
+    lm_head: Any, lora_config: Any | None = None
+) -> tuple[torch.dtype, torch.device]:
+    """Return `(dtype, device)` for a plain or quantized `ParallelLMHead`.
+
+    Quantized Marlin/compressed-tensors `lm_head` layers replace `.weight` with
+    `.weight_packed`/`.weight_scale`, so reading `lm_head.weight` raises
+    `AttributeError` during `LogitsProcessorWithLoRA` initialization.
+    """
+    weight = getattr(lm_head, "weight", None)
+    if isinstance(weight, torch.Tensor):
+        return weight.dtype, weight.device
+
+    dtype = getattr(lm_head, "params_dtype", None)
+    if dtype is None:
+        dtype = getattr(lora_config, "lora_dtype", None) or torch.bfloat16
+        if dtype == "auto":
+            dtype = torch.bfloat16
+
+    device: torch.device | None = None
+    for attr in ("weight_scale", "weight_packed", "qweight", "scales"):
+        t = getattr(lm_head, attr, None)
+        if isinstance(t, torch.Tensor):
+            device = t.device
+            break
+    if device is None and hasattr(lm_head, "parameters"):
+        p = next(lm_head.parameters(), None)
+        if p is not None:
+            device = p.device
+    if device is None and hasattr(lm_head, "buffers"):
+        b = next(lm_head.buffers(), None)
+        if b is not None:
+            device = b.device
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return dtype, device
+
+
 def _can_use_ba_splitk_base(use_ba_splitk: bool, base: torch.nn.Module) -> bool:
     return (
         use_ba_splitk
