@@ -166,9 +166,22 @@ def maybe_apply_head4r(
     _STATE.ops.head4r_rescore_bf16(h_shard, _STATE.weight_uva, cand_ids, exact_fp32)
 
     if _STATE.tp_size > 1:
-        from vllm.distributed.communication_op import tensor_model_parallel_all_reduce
+        from vllm.stargate import nv4_fused_ar
 
-        exact_fp32 = tensor_model_parallel_all_reduce(exact_fp32)
+        if (
+            nv4_fused_ar._NV4_AVAILABLE
+            and _STATE.tp_size in (2, 4)
+            and n_rows <= nv4_fused_ar.NV4_MAX_TOKENS
+            and cand_ids.shape[1] <= 2560
+            and hasattr(_STATE.ops, "nv4_allreduce_fp32")
+        ):
+            reduced = torch.empty_like(exact_fp32)
+            _STATE.ops.nv4_allreduce_fp32(exact_fp32, reduced)
+            exact_fp32 = reduced
+        else:
+            from vllm.distributed.communication_op import tensor_model_parallel_all_reduce
+
+            exact_fp32 = tensor_model_parallel_all_reduce(exact_fp32)
 
     if pre_lora_logits is not None:
         # Preserve exact lm_head LoRA delta computed by Punica on top of exact BF16 base logit.

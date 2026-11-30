@@ -15,6 +15,8 @@ import os
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
+import torch
+
 from vllm.stargate import env_flag
 
 if TYPE_CHECKING:
@@ -207,3 +209,43 @@ def maybe_apply_suffix_draft(
     return cache.refine_draft_tokens(
         request.request_id, list(all_ids), list(spec_token_ids), max_len
     )
+
+
+def maybe_apply_gpu_suffix_draft(
+    runner: Any,
+    input_batch: Any,
+    num_spec_tokens: int,
+) -> bool:
+    """Async-safe GPU suffix override right after `speculator.propose()` writes `draft_tokens`.
+
+    Scans `req_states.all_token_ids.gpu` directly on GPU (~10 us, zero CPU-GPU sync)
+    and replaces MTP drafts when a strong exact suffix match (>=5 tokens) is found.
+    Works identically across TP ranks under async scheduling and all PEFT LoRAs.
+    """
+    if not suffix_draft_enabled() or num_spec_tokens <= 0:
+        return False
+    spec_cfg = getattr(runner.vllm_config, "speculative_config", None)
+    if spec_cfg is None or getattr(spec_cfg, "draft_sample_method", "greedy") != "greedy":
+        return False
+    try:
+        from vllm.stargate import _stargate_merlin_ops as ops
+    except Exception:  # noqa: BLE001
+        return False
+    if not hasattr(ops, "gpu_suffix_override_i32"):
+        return False
+
+    min_match = int(os.environ.get("STARGATE_SUFFIX_MIN_MATCH", "5"))
+    max_window = int(os.environ.get("STARGATE_SUFFIX_WINDOW", "4096"))
+    idx = input_batch.idx_mapping
+    if idx.dtype != torch.int32:
+        idx = idx.to(torch.int32)
+    ops.gpu_suffix_override_i32(
+        runner.req_states.all_token_ids.gpu,
+        runner.req_states.total_len.gpu,
+        idx,
+        runner.req_states.draft_tokens,
+        int(num_spec_tokens),
+        max(4, min(16, min_match)),
+        max(128, max_window),
+    )
+    return True

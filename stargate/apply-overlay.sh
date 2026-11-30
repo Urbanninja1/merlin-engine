@@ -46,6 +46,13 @@ while IFS= read -r file; do
     fi
     (cd -- "$checkout" && sha256sum -- "$file") >> "$tmp"
 done <<< "$changed"
+if [[ -f "$checkout/vllm/stargate/build_ops.py" ]]; then
+    "$venv/bin/python" "$checkout/vllm/stargate/build_ops.py"
+    so_rel="vllm/stargate/_stargate_merlin_ops.so"
+    install -D -m 0755 -- "$checkout/$so_rel" "$site/$so_rel"
+    cmp -- "$checkout/$so_rel" "$site/$so_rel"
+    (cd -- "$checkout" && sha256sum -- "$so_rel") >> "$tmp"
+fi
 (cd -- "$checkout" && sha256sum -c --status "$tmp")
 mv -f -- "$tmp" "$report"
 printf 'Overlay %s verified (%s files).\n' "$commit" "$(wc -l <<< "$changed")"

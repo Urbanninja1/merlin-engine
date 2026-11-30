@@ -101,21 +101,27 @@ __global__ void head4r_rescore_bf16_kernel(
 // ============================================================================
 // 4B: Deterministic FP32 1-stage NV4 P2P AllReduce (+ ResidualAdd + GemmaRMSNorm)
 // ============================================================================
-constexpr int NV4_RING_SLOTS = 4;
+constexpr int NV4_RING_SLOTS = 8;
 constexpr int NV4_THREADS = 256;  // 8 warps
 
 struct NV4Workspace {
     bool initialized = false;
-    int rank = 0;
+    int rank = 0;          // local rank inside NV4 pair (0 or 1)
     int max_tokens = 0;
     int hidden_size = 0;
-    __nv_bfloat16* local_buf = nullptr;   // [4, max_tokens, hidden_size]
+    __nv_bfloat16* local_buf = nullptr;   // [NV4_RING_SLOTS, max_tokens, hidden_size]
     __nv_bfloat16* peer_buf = nullptr;
-    uint32_t* local_flags = nullptr;      // [4, max_tokens]
+    uint32_t* local_flags = nullptr;      // [NV4_RING_SLOTS, max_tokens]
     uint32_t* peer_flags = nullptr;
     uint32_t* row_seq = nullptr;          // [max_tokens]
     cudaIpcMemHandle_t buf_handle{};
     cudaIpcMemHandle_t flag_handle{};
+    // Hierarchical TP=4 (2 x NV4 pairs + pinned UVA cross-pair host ring):
+    bool tp4_initialized = false;
+    int pair_id = 0;                      // 0 or 1
+    void* host_shm_ptr = nullptr;
+    float* host_pair_buf = nullptr;       // [NV4_RING_SLOTS, 2, max_tokens, hidden_size]
+    uint32_t* host_pair_flags = nullptr;  // [NV4_RING_SLOTS, 2, max_tokens]
 };
 
 NV4Workspace g_nv4;
@@ -123,17 +129,18 @@ NV4Workspace g_nv4;
 __global__ void nv4_ar_add_rmsnorm_qwen35_kernel(
     const __nv_bfloat16* __restrict__ inp,       // [M, H]
     __nv_bfloat16* __restrict__ residual,        // [M, H] in-place updated
-    const __nv_bfloat16* __restrict__ weight,    // [H] zero-centered GemmaRMSNorm
+    const __nv_bfloat16* __restrict__ weight,    // [H] RMSNorm / GemmaRMSNorm
     __nv_bfloat16* __restrict__ out,             // [M, H]
-    __nv_bfloat16* __restrict__ local_buf,       // [4, max_tokens, H]
-    __nv_bfloat16* __restrict__ peer_buf,        // [4, max_tokens, H]
-    uint32_t* __restrict__ local_flags,          // [4, max_tokens]
-    uint32_t* __restrict__ peer_flags,           // [4, max_tokens]
+    __nv_bfloat16* __restrict__ local_buf,       // [NV4_RING_SLOTS, max_tokens, H]
+    __nv_bfloat16* __restrict__ peer_buf,        // [NV4_RING_SLOTS, max_tokens, H]
+    uint32_t* __restrict__ local_flags,          // [NV4_RING_SLOTS, max_tokens]
+    uint32_t* __restrict__ peer_flags,           // [NV4_RING_SLOTS, max_tokens]
     uint32_t* __restrict__ row_seq,              // [max_tokens]
     int max_tokens,
     int H,
     float eps,
-    int rank
+    int rank,
+    float weight_bias
 ) {
     const int m = blockIdx.x;
     const int tid = threadIdx.x;
@@ -217,7 +224,7 @@ __global__ void nv4_ar_add_rmsnorm_qwen35_kernel(
     }
     __syncthreads();
 
-    // 5. Apply Gemma zero-centered RMSNorm: out = res * inv_rms * (1.0f + w).
+    // 5. Apply RMSNorm (weight_bias=0) or Gemma zero-centered RMSNorm (weight_bias=1).
     const float inv_rms = s_inv_rms;
     const int4* w_vec = reinterpret_cast<const int4*>(weight);
     int4* out_vec = reinterpret_cast<int4*>(out + (int64_t)m * H);
@@ -232,11 +239,251 @@ __global__ void nv4_ar_add_rmsnorm_qwen35_kernel(
         for (int j = 0; j < 4; ++j) {
             float2 rf = __bfloat1622float2(rp[j]);
             float2 wf = __bfloat1622float2(wp[j]);
-            float ox = rf.x * inv_rms * (1.0f + wf.x);
-            float oy = rf.y * inv_rms * (1.0f + wf.y);
+            float ox = rf.x * inv_rms * (weight_bias + wf.x);
+            float oy = rf.y * inv_rms * (weight_bias + wf.y);
             op[j] = __floats2bfloat162_rn(ox, oy);
         }
         out_vec[i] = ov;
+    }
+}
+
+__global__ void nv4_tp4_ar_add_rmsnorm_kernel(
+    const __nv_bfloat16* __restrict__ inp,       // [M, H]
+    __nv_bfloat16* __restrict__ residual,        // [M, H] in-place updated
+    const __nv_bfloat16* __restrict__ weight,    // [H]
+    __nv_bfloat16* __restrict__ out,             // [M, H]
+    __nv_bfloat16* __restrict__ local_buf,
+    __nv_bfloat16* __restrict__ peer_buf,
+    uint32_t* __restrict__ local_flags,
+    uint32_t* __restrict__ peer_flags,
+    float* __restrict__ host_pair_buf,           // [NV4_RING_SLOTS, 2, max_tokens, H]
+    uint32_t* __restrict__ host_pair_flags,      // [NV4_RING_SLOTS, 2, max_tokens]
+    uint32_t* __restrict__ row_seq,
+    int max_tokens,
+    int H,
+    float eps,
+    int local_rank,
+    int pair_id,
+    float weight_bias
+) {
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int vec_len = H >> 3;
+
+    __shared__ uint32_t s_seq;
+    if (tid == 0) {
+        uint32_t next_seq = row_seq[m] + 1u;
+        row_seq[m] = next_seq;
+        s_seq = next_seq;
+    }
+    __syncthreads();
+
+    const uint32_t seq = s_seq;
+    const int slot = static_cast<int>(seq & (NV4_RING_SLOTS - 1));
+    const int64_t row_off = ((int64_t)slot * max_tokens + m) * H;
+    const int flag_idx = slot * max_tokens + m;
+
+    // Stage 1: Direct NV4 P2P exchange inside each NVLink pair (~1-2 us).
+    const int4* inp_vec = reinterpret_cast<const int4*>(inp + (int64_t)m * H);
+    int4* peer_vec = reinterpret_cast<int4*>(peer_buf + row_off);
+    for (int i = tid; i < vec_len; i += NV4_THREADS) {
+        peer_vec[i] = inp_vec[i];
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        st_release_sys_u32(peer_flags + flag_idx, seq);
+        while (ld_acquire_sys_u32(local_flags + flag_idx) < seq) {
+        }
+    }
+    __syncthreads();
+
+    // Stage 2: Pair leader (local_rank == 0) publishes deterministic FP32 pair sum to UVA host ring.
+    const int4* recv_vec = reinterpret_cast<const int4*>(local_buf + row_off);
+    const int64_t my_host_off = (((int64_t)slot * 2 + pair_id) * max_tokens + m) * H;
+    const int64_t other_host_off = (((int64_t)slot * 2 + (1 - pair_id)) * max_tokens + m) * H;
+    const int my_host_flag = (slot * 2 + pair_id) * max_tokens + m;
+    const int other_host_flag = (slot * 2 + (1 - pair_id)) * max_tokens + m;
+
+    if (local_rank == 0) {
+        float4* dst_f4 = reinterpret_cast<float4*>(host_pair_buf + my_host_off);
+        for (int i = tid; i < vec_len; i += NV4_THREADS) {
+            int4 lv = inp_vec[i];
+            int4 pv = recv_vec[i];
+            const __nv_bfloat162* lp = reinterpret_cast<const __nv_bfloat162*>(&lv);
+            const __nv_bfloat162* pp = reinterpret_cast<const __nv_bfloat162*>(&pv);
+            float2 a0 = __bfloat1622float2(lp[0]), b0 = __bfloat1622float2(pp[0]);
+            float2 a1 = __bfloat1622float2(lp[1]), b1 = __bfloat1622float2(pp[1]);
+            float2 a2 = __bfloat1622float2(lp[2]), b2 = __bfloat1622float2(pp[2]);
+            float2 a3 = __bfloat1622float2(lp[3]), b3 = __bfloat1622float2(pp[3]);
+            dst_f4[i * 2 + 0] = make_float4(a0.x + b0.x, a0.y + b0.y, a1.x + b1.x, a1.y + b1.y);
+            dst_f4[i * 2 + 1] = make_float4(a2.x + b2.x, a2.y + b2.y, a3.x + b3.x, a3.y + b3.y);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(host_pair_flags + my_host_flag, seq);
+        }
+    }
+
+    // Stage 3: All 4 ranks wait for the other pair's sum, reduce in fixed pair0 + pair1 order,
+    // and fuse ResidualAdd + RMSNorm/GemmaRMSNorm.
+    if (tid == 0) {
+        while (ld_acquire_sys_u32(host_pair_flags + other_host_flag) < seq) {
+        }
+    }
+    __syncthreads();
+
+    const float4* other_f4 = reinterpret_cast<const float4*>(host_pair_buf + other_host_off);
+    int4* res_vec = reinterpret_cast<int4*>(residual + (int64_t)m * H);
+    float sq_sum = 0.0f;
+    for (int i = tid; i < vec_len; i += NV4_THREADS) {
+        int4 lv = inp_vec[i];
+        int4 pv = recv_vec[i];
+        int4 rv = res_vec[i];
+        float4 o0 = other_f4[i * 2 + 0];
+        float4 o1 = other_f4[i * 2 + 1];
+        const float other_arr[8] = {o0.x, o0.y, o0.z, o0.w, o1.x, o1.y, o1.z, o1.w};
+        const __nv_bfloat162* lp = reinterpret_cast<const __nv_bfloat162*>(&lv);
+        const __nv_bfloat162* pp = reinterpret_cast<const __nv_bfloat162*>(&pv);
+        __nv_bfloat162* rp = reinterpret_cast<__nv_bfloat162*>(&rv);
+
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 lf = __bfloat1622float2(lp[j]);
+            float2 pf = __bfloat1622float2(pp[j]);
+            float2 rf = __bfloat1622float2(rp[j]);
+            float px = (local_rank == 0) ? (lf.x + pf.x) : (pf.x + lf.x);
+            float py = (local_rank == 0) ? (lf.y + pf.y) : (pf.y + lf.y);
+            float ox_other = other_arr[j * 2 + 0];
+            float oy_other = other_arr[j * 2 + 1];
+            float arx = (pair_id == 0) ? (px + ox_other) : (ox_other + px);
+            float ary = (pair_id == 0) ? (py + oy_other) : (oy_other + py);
+            float new_rx = arx + rf.x;
+            float new_ry = ary + rf.y;
+            sq_sum = fmaf(new_rx, new_rx, sq_sum);
+            sq_sum = fmaf(new_ry, new_ry, sq_sum);
+            rp[j] = __floats2bfloat162_rn(new_rx, new_ry);
+        }
+        res_vec[i] = rv;
+    }
+
+    sq_sum = warp_reduce_sum(sq_sum);
+    __shared__ float smem[NV4_THREADS / 32];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (lane == 0) smem[warp] = sq_sum;
+    __syncthreads();
+
+    __shared__ float s_inv_rms;
+    if (tid == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < (NV4_THREADS / 32); ++w) {
+            total += smem[w];
+        }
+        s_inv_rms = rsqrtf(total / static_cast<float>(H) + eps);
+    }
+    __syncthreads();
+
+    const float inv_rms = s_inv_rms;
+    const int4* w_vec = reinterpret_cast<const int4*>(weight);
+    int4* out_vec = reinterpret_cast<int4*>(out + (int64_t)m * H);
+    for (int i = tid; i < vec_len; i += NV4_THREADS) {
+        int4 rv = res_vec[i];
+        int4 wv = w_vec[i];
+        int4 ov;
+        const __nv_bfloat162* rp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 rf = __bfloat1622float2(rp[j]);
+            float2 wf = __bfloat1622float2(wp[j]);
+            op[j] = __floats2bfloat162_rn(
+                rf.x * inv_rms * (weight_bias + wf.x),
+                rf.y * inv_rms * (weight_bias + wf.y)
+            );
+        }
+        out_vec[i] = ov;
+    }
+}
+
+__global__ void nv4_tp4_allreduce_fp32_kernel(
+    const float* __restrict__ inp,
+    float* __restrict__ out,
+    float* __restrict__ local_buf_f32,
+    float* __restrict__ peer_buf_f32,
+    uint32_t* __restrict__ local_flags,
+    uint32_t* __restrict__ peer_flags,
+    float* __restrict__ host_pair_buf,
+    uint32_t* __restrict__ host_pair_flags,
+    uint32_t* __restrict__ row_seq,
+    int max_tokens,
+    int stride_f32,
+    int H_host,
+    int C,
+    int local_rank,
+    int pair_id
+) {
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    __shared__ uint32_t s_seq;
+    if (tid == 0) {
+        uint32_t next_seq = row_seq[m] + 1u;
+        row_seq[m] = next_seq;
+        s_seq = next_seq;
+    }
+    __syncthreads();
+
+    const uint32_t seq = s_seq;
+    const int slot = static_cast<int>(seq & (NV4_RING_SLOTS - 1));
+    const int64_t row_off = ((int64_t)slot * max_tokens + m) * stride_f32;
+    const int flag_idx = slot * max_tokens + m;
+
+    const float* inp_row = inp + (int64_t)m * C;
+    float* peer_row = peer_buf_f32 + row_off;
+    for (int i = tid; i < C; i += NV4_THREADS) {
+        peer_row[i] = inp_row[i];
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        st_release_sys_u32(peer_flags + flag_idx, seq);
+        while (ld_acquire_sys_u32(local_flags + flag_idx) < seq) {
+        }
+    }
+    __syncthreads();
+
+    const float* recv_row = local_buf_f32 + row_off;
+    const int64_t my_host_off = (((int64_t)slot * 2 + pair_id) * max_tokens + m) * H_host;
+    const int64_t other_host_off = (((int64_t)slot * 2 + (1 - pair_id)) * max_tokens + m) * H_host;
+    const int my_host_flag = (slot * 2 + pair_id) * max_tokens + m;
+    const int other_host_flag = (slot * 2 + (1 - pair_id)) * max_tokens + m;
+
+    if (local_rank == 0) {
+        float* dst = host_pair_buf + my_host_off;
+        for (int i = tid; i < C; i += NV4_THREADS) {
+            dst[i] = inp_row[i] + recv_row[i];
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(host_pair_flags + my_host_flag, seq);
+        }
+    }
+
+    if (tid == 0) {
+        while (ld_acquire_sys_u32(host_pair_flags + other_host_flag) < seq) {
+        }
+    }
+    __syncthreads();
+
+    const float* other_row = host_pair_buf + other_host_off;
+    float* out_row = out + (int64_t)m * C;
+    for (int i = tid; i < C; i += NV4_THREADS) {
+        float my_pair = (local_rank == 0) ? (inp_row[i] + recv_row[i]) : (recv_row[i] + inp_row[i]);
+        float other_pair = other_row[i];
+        out_row[i] = (pair_id == 0) ? (my_pair + other_pair) : (other_pair + my_pair);
     }
 }
 
@@ -304,13 +551,66 @@ __global__ void nv4_allreduce_bf16_kernel(
     }
 }
 
+__global__ void nv4_allreduce_fp32_kernel(
+    const float* __restrict__ inp,       // [M, C]
+    float* __restrict__ out,             // [M, C]
+    float* __restrict__ local_buf_f32,   // reinterpreted NV4 ring [RING, max_tokens, H/2]
+    float* __restrict__ peer_buf_f32,
+    uint32_t* __restrict__ local_flags,
+    uint32_t* __restrict__ peer_flags,
+    uint32_t* __restrict__ row_seq,
+    int max_tokens,
+    int stride_f32,
+    int C,
+    int rank
+) {
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    __shared__ uint32_t s_seq;
+    if (tid == 0) {
+        uint32_t next_seq = row_seq[m] + 1u;
+        row_seq[m] = next_seq;
+        s_seq = next_seq;
+    }
+    __syncthreads();
+
+    const uint32_t seq = s_seq;
+    const int slot = static_cast<int>(seq & (NV4_RING_SLOTS - 1));
+    const int64_t row_off = ((int64_t)slot * max_tokens + m) * stride_f32;
+    const int flag_idx = slot * max_tokens + m;
+
+    const float* inp_row = inp + (int64_t)m * C;
+    float* peer_row = peer_buf_f32 + row_off;
+    for (int i = tid; i < C; i += NV4_THREADS) {
+        peer_row[i] = inp_row[i];
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        st_release_sys_u32(peer_flags + flag_idx, seq);
+        while (ld_acquire_sys_u32(local_flags + flag_idx) < seq) {
+        }
+    }
+    __syncthreads();
+
+    const float* recv_row = local_buf_f32 + row_off;
+    float* out_row = out + (int64_t)m * C;
+    for (int i = tid; i < C; i += NV4_THREADS) {
+        float lv = inp_row[i];
+        float pv = recv_row[i];
+        out_row[i] = (rank == 0) ? (lv + pv) : (pv + lv);
+    }
+}
+
 __global__ void fused_add_gemma_rmsnorm_bf16_kernel(
     const __nv_bfloat16* __restrict__ inp,       // [M, H]
     __nv_bfloat16* __restrict__ residual,        // [M, H] in-place updated
-    const __nv_bfloat16* __restrict__ weight,    // [H] zero-centered GemmaRMSNorm
+    const __nv_bfloat16* __restrict__ weight,    // [H] RMSNorm / GemmaRMSNorm
     __nv_bfloat16* __restrict__ out,             // [M, H]
     int H,
-    float eps
+    float eps,
+    float weight_bias
 ) {
     const int m = blockIdx.x;
     const int tid = threadIdx.x;
@@ -371,8 +671,8 @@ __global__ void fused_add_gemma_rmsnorm_bf16_kernel(
             float2 rf = __bfloat1622float2(rp[j]);
             float2 wf = __bfloat1622float2(wp[j]);
             op[j] = __floats2bfloat162_rn(
-                rf.x * inv_rms * (1.0f + wf.x),
-                rf.y * inv_rms * (1.0f + wf.y)
+                rf.x * inv_rms * (weight_bias + wf.x),
+                rf.y * inv_rms * (weight_bias + wf.y)
             );
         }
         out_vec[i] = ov;
@@ -595,12 +895,48 @@ bool nv4_is_ready() {
     return g_nv4.initialized;
 }
 
-void nv4_ar_add_rmsnorm_qwen35(
+void nv4_tp4_host_connect(uint64_t host_ptr_u64, int64_t total_bytes, int64_t pair_id) {
+    if (g_nv4.tp4_initialized) return;
+    TORCH_CHECK(g_nv4.initialized, "NV4 IPC workspace must be initialized before TP4 host connect");
+    void* host_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(host_ptr_u64));
+    TORCH_CHECK(host_ptr != nullptr && total_bytes > 0);
+    const size_t buf_bytes =
+        static_cast<size_t>(NV4_RING_SLOTS) * 2 * g_nv4.max_tokens * g_nv4.hidden_size * sizeof(float);
+    const size_t flags_off = (buf_bytes + 255u) & ~static_cast<size_t>(255u);
+    const size_t flag_bytes =
+        static_cast<size_t>(NV4_RING_SLOTS) * 2 * g_nv4.max_tokens * sizeof(uint32_t);
+    TORCH_CHECK(static_cast<size_t>(total_bytes) >= flags_off + flag_bytes);
+
+    STARGATE_CUDA_CHECK(cudaHostRegister(host_ptr, static_cast<size_t>(total_bytes), cudaHostRegisterMapped));
+    void* dev_ptr = nullptr;
+    STARGATE_CUDA_CHECK(cudaHostGetDevicePointer(&dev_ptr, host_ptr, 0));
+    g_nv4.host_shm_ptr = host_ptr;
+    g_nv4.host_pair_buf = reinterpret_cast<float*>(dev_ptr);
+    g_nv4.host_pair_flags = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(dev_ptr) + flags_off);
+    g_nv4.pair_id = static_cast<int>(pair_id);
+    g_nv4.tp4_initialized = true;
+}
+
+bool nv4_tp4_is_ready() {
+    return g_nv4.initialized && g_nv4.tp4_initialized;
+}
+
+int64_t nv4_tp4_required_shm_bytes(int64_t max_tokens, int64_t hidden_size) {
+    const size_t buf_bytes =
+        static_cast<size_t>(NV4_RING_SLOTS) * 2 * max_tokens * hidden_size * sizeof(float);
+    const size_t flags_off = (buf_bytes + 255u) & ~static_cast<size_t>(255u);
+    const size_t flag_bytes =
+        static_cast<size_t>(NV4_RING_SLOTS) * 2 * max_tokens * sizeof(uint32_t);
+    return static_cast<int64_t>(flags_off + flag_bytes + 256u);
+}
+
+static void _launch_nv4_ar_add_rmsnorm(
     torch::Tensor inp,
     torch::Tensor residual,
     torch::Tensor weight,
     torch::Tensor out,
-    double eps
+    double eps,
+    float weight_bias
 ) {
     TORCH_CHECK(g_nv4.initialized, "NV4 IPC workspace not initialized");
     TORCH_CHECK(inp.is_cuda() && inp.dtype() == torch::kBFloat16);
@@ -613,21 +949,64 @@ void nv4_ar_add_rmsnorm_qwen35(
     if (M == 0) return;
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    nv4_ar_add_rmsnorm_qwen35_kernel<<<M, NV4_THREADS, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(inp.data_ptr<at::BFloat16>()),
-        reinterpret_cast<__nv_bfloat16*>(residual.data_ptr<at::BFloat16>()),
-        reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr<at::BFloat16>()),
-        reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
-        g_nv4.local_buf,
-        g_nv4.peer_buf,
-        g_nv4.local_flags,
-        g_nv4.peer_flags,
-        g_nv4.row_seq,
-        g_nv4.max_tokens,
-        H,
-        static_cast<float>(eps),
-        g_nv4.rank
-    );
+    if (g_nv4.tp4_initialized) {
+        nv4_tp4_ar_add_rmsnorm_kernel<<<M, NV4_THREADS, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(inp.data_ptr<at::BFloat16>()),
+            reinterpret_cast<__nv_bfloat16*>(residual.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr<at::BFloat16>()),
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+            g_nv4.local_buf,
+            g_nv4.peer_buf,
+            g_nv4.local_flags,
+            g_nv4.peer_flags,
+            g_nv4.host_pair_buf,
+            g_nv4.host_pair_flags,
+            g_nv4.row_seq,
+            g_nv4.max_tokens,
+            H,
+            static_cast<float>(eps),
+            g_nv4.rank,
+            g_nv4.pair_id,
+            weight_bias
+        );
+    } else {
+        nv4_ar_add_rmsnorm_qwen35_kernel<<<M, NV4_THREADS, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(inp.data_ptr<at::BFloat16>()),
+            reinterpret_cast<__nv_bfloat16*>(residual.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr<at::BFloat16>()),
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+            g_nv4.local_buf,
+            g_nv4.peer_buf,
+            g_nv4.local_flags,
+            g_nv4.peer_flags,
+            g_nv4.row_seq,
+            g_nv4.max_tokens,
+            H,
+            static_cast<float>(eps),
+            g_nv4.rank,
+            weight_bias
+        );
+    }
+}
+
+void nv4_ar_add_rmsnorm_qwen35(
+    torch::Tensor inp,
+    torch::Tensor residual,
+    torch::Tensor weight,
+    torch::Tensor out,
+    double eps
+) {
+    _launch_nv4_ar_add_rmsnorm(inp, residual, weight, out, eps, 1.0f);
+}
+
+void nv4_ar_add_rmsnorm_std(
+    torch::Tensor inp,
+    torch::Tensor residual,
+    torch::Tensor weight,
+    torch::Tensor out,
+    double eps
+) {
+    _launch_nv4_ar_add_rmsnorm(inp, residual, weight, out, eps, 0.0f);
 }
 
 void nv4_allreduce_bf16(torch::Tensor inp, torch::Tensor out) {
@@ -652,6 +1031,52 @@ void nv4_allreduce_bf16(torch::Tensor inp, torch::Tensor out) {
         H,
         g_nv4.rank
     );
+}
+
+void nv4_allreduce_fp32(torch::Tensor inp, torch::Tensor out) {
+    TORCH_CHECK(g_nv4.initialized, "NV4 IPC workspace not initialized");
+    TORCH_CHECK(inp.is_cuda() && inp.dtype() == torch::kFloat32);
+    TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kFloat32);
+    const int M = static_cast<int>(inp.size(0));
+    const int C = static_cast<int>(inp.size(1));
+    const int stride_f32 = g_nv4.hidden_size / 2;
+    TORCH_CHECK(M <= g_nv4.max_tokens && C <= stride_f32);
+    if (M == 0 || C == 0) return;
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    if (g_nv4.tp4_initialized) {
+        nv4_tp4_allreduce_fp32_kernel<<<M, NV4_THREADS, 0, stream>>>(
+            inp.data_ptr<float>(),
+            out.data_ptr<float>(),
+            reinterpret_cast<float*>(g_nv4.local_buf),
+            reinterpret_cast<float*>(g_nv4.peer_buf),
+            g_nv4.local_flags,
+            g_nv4.peer_flags,
+            g_nv4.host_pair_buf,
+            g_nv4.host_pair_flags,
+            g_nv4.row_seq,
+            g_nv4.max_tokens,
+            stride_f32,
+            g_nv4.hidden_size,
+            C,
+            g_nv4.rank,
+            g_nv4.pair_id
+        );
+    } else {
+        nv4_allreduce_fp32_kernel<<<M, NV4_THREADS, 0, stream>>>(
+            inp.data_ptr<float>(),
+            out.data_ptr<float>(),
+            reinterpret_cast<float*>(g_nv4.local_buf),
+            reinterpret_cast<float*>(g_nv4.peer_buf),
+            g_nv4.local_flags,
+            g_nv4.peer_flags,
+            g_nv4.row_seq,
+            g_nv4.max_tokens,
+            stride_f32,
+            C,
+            g_nv4.rank
+        );
+    }
 }
 
 void lora_shrink_expand_bf16(
@@ -702,12 +1127,13 @@ void lora_shrink_expand_bf16(
     );
 }
 
-void fused_add_gemma_rmsnorm_bf16(
+static void _launch_fused_add_rmsnorm_bf16(
     torch::Tensor inp,
     torch::Tensor residual,
     torch::Tensor weight,
     torch::Tensor out,
-    double eps
+    double eps,
+    float weight_bias
 ) {
     TORCH_CHECK(inp.is_cuda() && inp.dtype() == torch::kBFloat16);
     TORCH_CHECK(residual.is_cuda() && residual.dtype() == torch::kBFloat16);
@@ -725,7 +1151,141 @@ void fused_add_gemma_rmsnorm_bf16(
         reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
         H,
-        static_cast<float>(eps)
+        static_cast<float>(eps),
+        weight_bias
+    );
+}
+
+void fused_add_gemma_rmsnorm_bf16(
+    torch::Tensor inp,
+    torch::Tensor residual,
+    torch::Tensor weight,
+    torch::Tensor out,
+    double eps
+) {
+    _launch_fused_add_rmsnorm_bf16(inp, residual, weight, out, eps, 1.0f);
+}
+
+void fused_add_rmsnorm_bf16(
+    torch::Tensor inp,
+    torch::Tensor residual,
+    torch::Tensor weight,
+    torch::Tensor out,
+    double eps
+) {
+    _launch_fused_add_rmsnorm_bf16(inp, residual, weight, out, eps, 0.0f);
+}
+
+// -----------------------------------------------------------------------------
+// 5. Async-safe GPU Suffix Draft Override (zero CPU-GPU sync, works on UVA all_token_ids)
+//    Scans the recent history window of each active request for the most recent exact
+//    `min_match`-token suffix match and writes up to `num_spec_tokens` continuation
+//    tokens directly into `draft_tokens[req_idx, :]` on GPU.
+// -----------------------------------------------------------------------------
+
+__global__ void gpu_suffix_override_kernel(
+    const int32_t* __restrict__ all_token_ids,  // [max_reqs, max_model_len] (UVA or GPU)
+    const int32_t* __restrict__ total_len,      // [max_reqs]
+    const int32_t* __restrict__ idx_mapping,    // [num_reqs]
+    int64_t* __restrict__ draft_tokens,         // [max_reqs, draft_stride]
+    int64_t max_model_len,
+    int draft_stride,
+    int num_spec_tokens,
+    int min_match,
+    int max_window
+) {
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int req_idx = idx_mapping[b];
+    const int L = total_len[req_idx];
+    if (L < min_match + 3 || num_spec_tokens <= 0) return;
+
+    const int32_t* row = all_token_ids + (int64_t)req_idx * max_model_len;
+    const int search_start = (L - max_window > min_match) ? (L - max_window) : min_match;
+    // Candidate match end `pos` (inclusive) must leave >= 2 continuation tokens before L-1.
+    const int search_end = L - 3;
+    if (search_end < search_start) return;
+
+    // Cache the last `min_match` tokens in shared memory (at most 16).
+    __shared__ int32_t s_pat[16];
+    if (tid < min_match) {
+        s_pat[tid] = row[L - min_match + tid];
+    }
+    __syncthreads();
+
+    int best_pos = -1;
+    for (int pos = search_end - tid; pos >= search_start; pos -= blockDim.x) {
+        if (row[pos] == s_pat[min_match - 1]) {
+            bool ok = true;
+            #pragma unroll 8
+            for (int j = 0; j < min_match - 1; ++j) {
+                if (row[pos - (min_match - 1) + j] != s_pat[j]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                best_pos = pos;
+                break;  // scanning descending -> first hit per thread is its latest match
+            }
+        }
+    }
+
+    // Deterministic max reduction across threads -> identical on TP0 and TP1.
+    __shared__ int s_best[256];
+    s_best[tid] = best_pos;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride && s_best[tid + stride] > s_best[tid]) {
+            s_best[tid] = s_best[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    const int match_pos = s_best[0];
+    if (match_pos < 0) return;
+
+    // Available continuation tokens strictly before current end L (match_pos+1 .. L-1).
+    const int avail = L - 1 - match_pos;
+    if (avail < 2) return;
+    if (tid < num_spec_tokens) {
+        int64_t* dst = draft_tokens + (int64_t)req_idx * draft_stride;
+        if (tid < avail) {
+            dst[tid] = static_cast<int64_t>(row[match_pos + 1 + tid]);
+        }
+    }
+}
+
+void gpu_suffix_override_i32(
+    torch::Tensor all_token_ids,
+    torch::Tensor total_len,
+    torch::Tensor idx_mapping,
+    torch::Tensor draft_tokens,
+    int64_t num_spec_tokens,
+    int64_t min_match,
+    int64_t max_window
+) {
+    const int num_reqs = static_cast<int>(idx_mapping.size(0));
+    if (num_reqs == 0 || num_spec_tokens <= 0) return;
+    TORCH_CHECK(min_match >= 2 && min_match <= 16);
+    TORCH_CHECK(draft_tokens.is_cuda() && draft_tokens.dtype() == torch::kInt64);
+    TORCH_CHECK(total_len.is_cuda() && total_len.dtype() == torch::kInt32);
+    TORCH_CHECK(idx_mapping.is_cuda() && idx_mapping.dtype() == torch::kInt32);
+    const int64_t max_model_len = all_token_ids.size(1);
+    const int draft_stride = static_cast<int>(draft_tokens.size(1));
+    const int k_eff = static_cast<int>(num_spec_tokens < draft_stride ? num_spec_tokens : draft_stride);
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    gpu_suffix_override_kernel<<<num_reqs, 256, 0, stream>>>(
+        all_token_ids.data_ptr<int32_t>(),
+        total_len.data_ptr<int32_t>(),
+        idx_mapping.data_ptr<int32_t>(),
+        draft_tokens.data_ptr<int64_t>(),
+        max_model_len,
+        draft_stride,
+        k_eff,
+        static_cast<int>(min_match),
+        static_cast<int>(max_window)
     );
 }
 
@@ -734,8 +1294,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("nv4_ipc_alloc", &nv4_ipc_alloc, "4B: Allocate local NV4 IPC ring buffers and export handles");
     m.def("nv4_ipc_connect", &nv4_ipc_connect, "4B: Open peer NV4 IPC handles");
     m.def("nv4_is_ready", &nv4_is_ready, "4B: Whether NV4 IPC workspace is connected");
-    m.def("nv4_ar_add_rmsnorm_qwen35", &nv4_ar_add_rmsnorm_qwen35, "4B: Deterministic FP32 NV4 AllReduce + ResidualAdd + GemmaRMSNorm");
+    m.def("nv4_tp4_host_connect", &nv4_tp4_host_connect, "4B: Register shared UVA host ring for hierarchical 2xNV4 TP=4 all-reduce");
+    m.def("nv4_tp4_is_ready", &nv4_tp4_is_ready, "4B: Whether hierarchical 2xNV4 TP=4 workspace is connected");
+    m.def("nv4_tp4_required_shm_bytes", &nv4_tp4_required_shm_bytes, "4B: Required shared-memory byte size for TP=4 UVA host ring");
+    m.def("nv4_ar_add_rmsnorm_qwen35", &nv4_ar_add_rmsnorm_qwen35, "4B: Deterministic FP32 NV4 (TP2/TP4) AllReduce + ResidualAdd + GemmaRMSNorm");
+    m.def("nv4_ar_add_rmsnorm_std", &nv4_ar_add_rmsnorm_std, "4B: Deterministic FP32 NV4 (TP2/TP4) AllReduce + ResidualAdd + standard RMSNorm");
     m.def("nv4_allreduce_bf16", &nv4_allreduce_bf16, "4B: Deterministic FP32 NV4 AllReduce");
+    m.def("nv4_allreduce_fp32", &nv4_allreduce_fp32, "4B: Deterministic FP32 NV4 (TP2/TP4) AllReduce for head4r logits");
     m.def("fused_add_gemma_rmsnorm_bf16", &fused_add_gemma_rmsnorm_bf16, "4B: Single-kernel FP32 ResidualAdd + GemmaRMSNorm for M > NV4_MAX_TOKENS");
+    m.def("fused_add_rmsnorm_bf16", &fused_add_rmsnorm_bf16, "4B: Single-kernel FP32 ResidualAdd + standard RMSNorm for M > NV4_MAX_TOKENS");
     m.def("lora_shrink_expand_bf16", &lora_shrink_expand_bf16, "4C: Small-batch rank-aware skip-zero LoRA shrink+expand");
+    m.def("gpu_suffix_override_i32", &gpu_suffix_override_i32, "5: Async-safe GPU suffix draft override on UVA all_token_ids");
 }

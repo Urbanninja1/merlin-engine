@@ -158,6 +158,10 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         self.pre_fc_norm_embedding = Qwen3_5RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
+        if config.model_type == "qwen3_5_text":
+            from vllm.stargate.nv4_fused_ar import maybe_enable_nv4_fused_model
+
+            maybe_enable_nv4_fused_model(self)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)

@@ -3134,6 +3134,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            from vllm.stargate.spec_draft import maybe_apply_gpu_suffix_draft
+
+            maybe_apply_gpu_suffix_draft(self, input_batch, num_spec_tokens)
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
                     self.speculator.draft_token_confidence_probs, input_batch
