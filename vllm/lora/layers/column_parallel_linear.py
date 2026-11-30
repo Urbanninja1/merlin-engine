@@ -268,53 +268,11 @@ class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
         lora_b: list[torch.Tensor | None],
     ) -> tuple[list[torch.Tensor | None], list[torch.Tensor | None]]:
         """Expand packed adapter groups when they don't match n_slices.
-        E.g. in_proj_qkv (covers Q+K+V) + in_proj_z.
-
-        A None group member means that member was not adapted; the slice(s)
-        it covers are emitted as None placeholders so subsequent groups stay
-        aligned and those slices are left at base weights. This matches the
-        None-tolerance already present in slice_lora_b() and the set_lora()
-        stacking loop.
+        E.g. in_proj_qkv (covers Q+K+V) + in_proj_z (including leading None).
         """
-        expanded_a: list[torch.Tensor | None] = []
-        expanded_b: list[torch.Tensor | None] = []
-        start_idx = 0
-        for a_i, b_i in zip(lora_a, lora_b):
-            if b_i is None:
-                # Unadapted group member: its row count is unknown (the tensor
-                # is missing), so infer its coverage as the remaining slices.
-                # This is exact for the only layout that reaches this path,
-                # the fused GDN in_proj_qkvz group, whose sole multi-slice
-                # member (in_proj_qkv, Q+K+V) leads and whose only optional
-                # member (in_proj_z) trails.
-                covered = self.n_slices - start_idx
-                for _ in range(covered):
-                    expanded_a.append(None)
-                    expanded_b.append(None)
-                start_idx += covered
-                continue
-            # Determine which output slices this b_i covers.
-            b_rows, cu_rows, covered = b_i.shape[0], 0, 0
-            for i in range(start_idx, self.n_slices):
-                cu_rows += self.output_sizes[i]
-                if cu_rows == b_rows:
-                    covered = i - start_idx + 1
-                    break
-            else:
-                raise ValueError(
-                    f"Cannot determine how to split lora_b with {b_rows} rows "
-                    f"into {self.n_slices} slices with output sizes "
-                    f"{self.output_sizes} starting from index {start_idx}."
-                )
-            # Split b_i into per-slice tensors and replicate a_i for each.
-            start = 0
-            for j in range(covered):
-                size = self.output_sizes[start_idx + j]
-                expanded_b.append(b_i[start : start + size, :])
-                expanded_a.append(a_i)
-                start += size
-            start_idx += covered
-        return expanded_a, expanded_b
+        from vllm.stargate.lora_patches import expand_packed_lora_groups
+
+        return expand_packed_lora_groups(self.output_sizes, lora_a, lora_b)
 
     def set_lora(
         self,

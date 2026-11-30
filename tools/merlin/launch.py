@@ -2243,6 +2243,32 @@ def _build_27b(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     else:
         capture = srv["capture_sizes"] if spec_k == "4" else shape["capture_sizes_k_other"]
     lpt_flags = [] if lpt == "0" else ["--long-prefill-token-threshold", lpt]
+    ssm_dtype = _knob(env, "SSM_DTYPE", "float16", True)
+    if ssm_dtype not in ("float16", "float32", "bfloat16"):
+        raise LaunchError(f"SSM_DTYPE must be float16, float32, or bfloat16 (got {ssm_dtype!r})", 2)
+    lora_flags: list[str] = []
+    if _knob(env, "STARGATE_ENABLE_LORA", "0", True) == "1":
+        max_loras = _int_knob(env, "STARGATE_MAX_LORAS", True, "2", 2)
+        max_cpu_loras = _int_knob(env, "STARGATE_MAX_CPU_LORAS", True, "8", 2)
+        max_lora_rank = _int_knob(env, "STARGATE_MAX_LORA_RANK", True, "96", 2)
+        env["VLLM_LORA_ENABLE_DUAL_STREAM"] = _knob(env, "VLLM_LORA_ENABLE_DUAL_STREAM", "1", True)
+        env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = _knob(env, "VLLM_ALLOW_RUNTIME_LORA_UPDATING", "1", True)
+        env["VLLM_HOST_EMBED_TABLE"] = _knob(env, "VLLM_HOST_EMBED_TABLE", "1", True)
+        lora_flags += [
+            "--enable-lora",
+            "--max-loras", max_loras,
+            "--max-cpu-loras", max_cpu_loras,
+            "--max-lora-rank", max_lora_rank,
+        ]
+        lora_modules = (environ_in.get("STARGATE_LORA_MODULES") or "").strip()
+        if lora_modules:
+            lora_flags += ["--lora-modules", *lora_modules.split()]
+        if "KV_BYTES" not in environ_in:
+            kv_bytes = "auto"
+    default_gpu_mem_util = (
+        "0.88" if (lora_flags and kv_bytes == "auto") else "0.96"
+    )
+    gpu_mem_util = _knob(env, "GPU_MEM_UTIL", default_gpu_mem_util, True)
     kvf = [] if kv_bytes == "auto" else ["--kv-cache-memory-bytes", kv_bytes]
     chunk = _int_knob(env, "CHUNK", True, str(srv["max_num_batched_tokens"]), 2)
     block = _int_knob(env, "BLOCK_SIZE", True, str(srv["block_size"]) if "block_size" in srv else None, 2)
@@ -2251,11 +2277,11 @@ def _build_27b(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     args = [
         "--served-model-name", served,
         "--tensor-parallel-size", str(srv["tensor_parallel"]), "--attention-backend", "FLASHINFER",
-        "--max-model-len", maxlen, "--gpu-memory-utilization", "0.96",
-        "--kv-cache-dtype", srv.get("kv_cache_dtype", "fp8_e4m3"), *kvf, "--mamba-ssm-cache-dtype", "float16",
+        "--max-model-len", maxlen, "--gpu-memory-utilization", gpu_mem_util,
+        "--kv-cache-dtype", srv.get("kv_cache_dtype", "fp8_e4m3"), *kvf, "--mamba-ssm-cache-dtype", ssm_dtype,
         "--max-num-seqs", seqs, "--max-num-batched-tokens", chunk,
         "--enable-prefix-caching", "--mamba-cache-mode", "align", "--enable-prompt-tokens-details", *lpt_flags,
-        "--prefix-match-unit", "16", "--enable-mamba-shared-prefix-checkpoint", *rssm,
+        "--prefix-match-unit", "16", "--enable-mamba-shared-prefix-checkpoint", *rssm, *lora_flags,
     ]
     if block is not None:
         args += ["--block-size", block]

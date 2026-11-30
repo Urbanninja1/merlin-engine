@@ -79,6 +79,17 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         vocab_size: int,
         **kwargs,
     ):
+        from vllm.stargate.lora_patches import (
+            update_punica_gpu_metadata_zero_sync,
+            zero_sync_punica_enabled,
+        )
+
+        if zero_sync_punica_enabled():
+            update_punica_gpu_metadata_zero_sync(
+                self, mapping, lora_index_to_id, max_loras, vocab_size
+            )
+            return
+
         self.is_prefill = mapping.is_prefill
         self._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
 

@@ -1352,11 +1352,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
             # --- GDN in_proj_ba split-K (sm_86, small M): VLLM_GDN_BA_SPLITK ---
-            # The op dispatches on M itself.
-            if ba_splitk_applies(self.use_ba_splitk, self.in_proj_ba):
-                ba = torch.ops.vllm.gdn_ba_splitk(hidden_states, self.in_proj_ba.weight)
-            else:
-                ba, _ = self.in_proj_ba(hidden_states)
+            # Preserve split-K even when in_proj_ba is LoRA-wrapped.
+            from vllm.stargate.lora_patches import apply_in_proj_ba_splitk_with_lora
+
+            ba = apply_in_proj_ba_splitk_with_lora(
+                self.in_proj_ba, hidden_states, self.use_ba_splitk
+            )
 
         use_fused_gdn_spec_decode = (
             self.enable_fused_gdn_spec_decode

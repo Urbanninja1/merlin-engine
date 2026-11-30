@@ -96,9 +96,12 @@ class LoraState:
         req_ids: list[str],
         idx_mapping: np.ndarray,
         num_scheduled_tokens: np.ndarray,
+        cu_num_logits_np: np.ndarray | None = None,
     ) -> tuple[tuple[int, ...], tuple[int, ...], set[LoRARequest]]:
+        from vllm.stargate.lora_patches import expand_prompt_lora_mapping
+
         lora_ids = self.lora_ids[idx_mapping]
-        prompt_lora_mapping = tuple(lora_ids)
+        prompt_lora_mapping = expand_prompt_lora_mapping(lora_ids, cu_num_logits_np)
         token_lora_mapping = tuple(lora_ids.repeat(num_scheduled_tokens))
         active_lora_requests: set[LoRARequest] = self.get_activate_loras(req_ids)
         return prompt_lora_mapping, token_lora_mapping, active_lora_requests

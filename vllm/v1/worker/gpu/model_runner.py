@@ -279,13 +279,16 @@ def _host_embed_tables(runner) -> None:
         for name, mod in root.named_modules():
             if not name.endswith("embed_tokens"):
                 continue
-            p = getattr(mod, "weight", None)
+            from vllm.stargate.lora_patches import unwrap_lora_base_layer
+
+            target_mod = unwrap_lora_base_layer(mod)
+            p = getattr(target_mod, "weight", None)
             if p is None or getattr(p, "_vllm_is_uva_offloaded", False):
                 continue
             if p.device.type != "cuda":
                 continue
 
-            quant_method = type(getattr(mod, "quant_method", None)).__name__
+            quant_method = type(getattr(target_mod, "quant_method", None)).__name__
             if quant_method != "UnquantizedEmbeddingMethod":
                 skip(
                     f"{label}/{name}",
@@ -312,10 +315,10 @@ def _host_embed_tables(runner) -> None:
                     f"({nbytes / (1024**3):.2f} GiB): {e}. "
                     + _HOST_EMBED_PIN_HINT
                 ) from e
-            mod._host_embed_weight = cpu_data
+            target_mod._host_embed_weight = cpu_data
             p.data = uva
             p._vllm_is_uva_offloaded = True
-            mod.use_fused_embedding = False
+            target_mod.use_fused_embedding = False
             total += nbytes
             n_tables += 1
             logger.info(
@@ -2552,6 +2555,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_batch.req_ids,
                     input_batch.idx_mapping_np,
                     input_batch.num_scheduled_tokens,
+                    input_batch.cu_num_logits_np,
                 )
                 self._set_active_loras(*lora_inputs)
         else:

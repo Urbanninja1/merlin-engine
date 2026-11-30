@@ -245,17 +245,22 @@ def is_base_embedding_weights(name: str) -> bool:
 def get_supported_lora_modules(model: nn.Module) -> list[str]:
     """In vLLM, all linear layers support LoRA."""
     supported_lora_modules: set[str] = set()
+    excluded_lora_modules: set[str] = set()
     for name, module in model.named_modules():
+        excluded = getattr(module, "lora_excluded_modules", None)
+        if excluded:
+            excluded_lora_modules.update(excluded)
         # get the embedding modules if the module's embedding_modules
         # is not empty.
         embedding_modules = getattr(module, "embedding_modules", None)
         if embedding_modules is not None:
-            for name in embedding_modules:
-                supported_lora_modules.add(name)
+            for emb_name in embedding_modules:
+                supported_lora_modules.add(emb_name)
 
         if isinstance(module, (LinearBase, MoERunner)):
             supported_lora_modules.add(name.split(".")[-1])
 
+    supported_lora_modules.difference_update(excluded_lora_modules)
     return list(supported_lora_modules)
 
 

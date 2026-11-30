@@ -327,6 +327,9 @@ class Qwen3_5ForCausalLMBase(
         "embed_tokens": "input_embeddings",
         "lm_head": "output_embeddings",
     }
+    # GDN conv1d is a ColumnParallelLinear whose .forward() is never called;
+    # exclude it from LoRA wrapping so it wastes zero adapter buffer VRAM.
+    lora_excluded_modules = frozenset({"conv1d"})
 
     # Some community text-only checkpoints keep the extraneous
     # `model.language_model.` prefix inherited from the VL training stack.
