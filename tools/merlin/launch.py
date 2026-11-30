@@ -2237,8 +2237,10 @@ def _build_27b(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     if max_pixels:
         extra_flags += ["--mm-processor-kwargs", f'{{"size":{{"longest_edge":{max_pixels},"shortest_edge":65536}}}}']
     dflash_model = (environ_in.get("STARGATE_DFLASH_MODEL") or "").strip()
-    if not dflash_model and spec_k not in ("1", "3", "4"):
-        raise LaunchError("SPEC_K must be 1, 3 or 4 (the measured values; 4 is the default)", 2)
+    suffix_draft = _knob(env, "STARGATE_SUFFIX_DRAFT", "0", True) == "1"
+    allowed_spec_k = ("1", "3", "4", "8") if suffix_draft else ("1", "3", "4")
+    if not dflash_model and spec_k not in allowed_spec_k:
+        raise LaunchError(f"SPEC_K must be one of {allowed_spec_k} (4 is the default)", 2)
     if shape.get("spec_k_fixed"):
         capture = srv["capture_sizes"]
     else:
@@ -2269,6 +2271,8 @@ def _build_27b(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     max_logprobs = _int_knob(env, "STARGATE_MAX_LOGPROBS", True, None, 2)
     if max_logprobs is not None:
         extra_flags += ["--max-logprobs", max_logprobs]
+    if _knob(env, "STARGATE_TRUST_REQUEST_CHAT_TEMPLATE", "0", True) == "1":
+        extra_flags.append("--trust-request-chat-template")
     default_gpu_mem_util = (
         "0.88" if (lora_flags and kv_bytes == "auto") else "0.96"
     )
@@ -2308,20 +2312,25 @@ def _build_27b(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         if draft_method == "greedy":
             spec_obj["use_local_argmax_reduction"] = True
     if adaptive_k:
-        from vllm.stargate.spec_draft import adaptive_k_schedule
+        from vllm.stargate.spec_draft import adaptive_k_schedule, mtp_max_k
 
-        spec_obj["num_speculative_tokens_per_batch_size"] = adaptive_k_schedule(int(spec_k))
-        # Lean 12-size adaptive decode set (max 32 vs stock 80 -> saves ~1.4 GiB/card VRAM
-        # while covering 100% of adaptive B*(K+1) shapes for B=1..16!).
+        mtp_k = min(int(spec_k), mtp_max_k(4)) if (suffix_draft and not dflash_model) else int(spec_k)
+        spec_obj["num_speculative_tokens_per_batch_size"] = adaptive_k_schedule(mtp_k)
+        # Lean adaptive decode set (max 32 vs stock 80 -> saves ~1.4 GiB/card VRAM
+        # while covering 100% of adaptive B*(K+1) shapes for B=1..16 + K=8 suffix!).
         if dflash_model:
             capture = [1, 2, 4, 8, 12, 16, 18, 20, 24, 32]
+        elif int(spec_k) >= 8:
+            capture = [1, 2, 4, 5, 8, 9, 10, 12, 16, 18, 20, 24, 32]
         else:
             capture = [1, 2, 4, 5, 8, 10, 12, 16, 18, 20, 24, 32]
+    cg_spec_lora = _knob(env, "STARGATE_CUDAGRAPH_SPECIALIZE_LORA", "1", True) != "0"
+    cg_spec_lora_frag = "" if cg_spec_lora else ',"cudagraph_specialize_lora":false'
     args += [
         "--speculative-config", json.dumps(spec_obj, separators=(",", ":")),
         "--compilation-config",
         '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[' + ",".join(map(str, capture))
-        + '],"inductor_compile_config":' + B27_INDUCTOR + "}",
+        + ']' + cg_spec_lora_frag + ',"inductor_compile_config":' + B27_INDUCTOR + "}",
         *_generation_override(env, "" if ckpt_tpl else B27_GENERATION, notes),
         "--default-chat-template-kwargs", thinking,
         *reasoning_args, *tool_args,
