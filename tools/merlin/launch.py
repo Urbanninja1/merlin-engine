@@ -1776,7 +1776,10 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
                             lpt)
     seqs, maxlen = _shape_knobs(env, _session_cap(p, environ_in, notes), str(base["max_model_len"]), 1, notes)
     # topology mode (the selector itself runs in the host phase)
-    auto_topo = env.get("AUTO_TOPO", "0")
+    nvlink_comm = p.get("p2p_on_env") if p["match"].get("link") == "nvlink" else None
+    if nvlink_comm and env.get("MERLIN_NVLINK_PROFILES") != "1":
+        raise LaunchError(f"{p['id']} requires MERLIN_NVLINK_PROFILES=1", 2)
+    auto_topo = env.get("AUTO_TOPO", "1" if nvlink_comm else "0")
     if auto_topo in ("0", ""):
         topo_on = False
     elif auto_topo in ("1", "strict"):
@@ -4097,6 +4100,14 @@ def host_phase(plan: Plan) -> None:
         _check_shadow(tree)
         _toolchain(plan, full=True)
         _topology(plan)
+        if plan.profile["match"].get("link") == "nvlink" and (comm := plan.profile.get("p2p_on_env")):
+            if not plan.topo.get("on") or not env.get("TOPO_DECISION_JSON"):
+                raise LaunchError(f"{plan.profile['id']} requires an AUTO_TOPO decision", 2)
+            for variable, value in comm.items():
+                if value:
+                    env[variable] = value
+                else:
+                    env.pop(variable, None)
     else:
         if fam == "svl":
             check_remote_code(plan.ckpt, plan.repo / CHECKPOINTS["nemotron-super-vl"][1] / "remote-code.sha256")

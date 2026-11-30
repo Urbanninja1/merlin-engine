@@ -3,7 +3,7 @@
  "model": "flash-next",
  "labels": {
   "tested": "tested on the reference host",
-  "testing": "🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run",
+  "testing": "\ud83d\udfe1 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run",
   "untested": "untested / community-validated"
  },
  "reference": {
@@ -1527,7 +1527,7 @@
     "None: no A30 run report exists."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 921,248 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (486,838 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 921,248 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (486,838 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8.",
     "Consumer Ada (RTX 4090) has no P2P in the stock driver: the default mode is P2P=off; use P2P=on only with a patched open kernel module. A30 supports P2P over PCIe.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
@@ -1993,7 +1993,7 @@
     "None: no A100 run report exists; the only sm_80 Flash-Next reports are CMP 170HX rigs."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 670,339 tokens = 2 x 262K / 4 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (344,532 tokens = 1 x 262K / 2 x 131K) and its runs do not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 670,339 tokens = 2 x 262K / 4 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (344,532 tokens = 1 x 262K / 2 x 131K) and its runs do not qualify FP8.",
     "TP1 PP1: no expert parallel, no pipeline, no interconnect traffic.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
@@ -2104,7 +2104,7 @@
     "None: no A100 run report exists; the only sm_80 Flash-Next reports are CMP 170HX rigs."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,632,351 tokens = 21 x 262K / 39 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,980,951 tokens = 11 x 262K / 20 x 131K) and its runs do not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,632,351 tokens = 21 x 262K / 39 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,980,951 tokens = 11 x 262K / 20 x 131K) and its runs do not qualify FP8.",
     "A100 80 GB cards (SXM or PCIe) report P2P over NVLink / PCIe: default P2P=on.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
@@ -2195,7 +2195,7 @@
     "None: no A100 run report exists; the only sm_80 Flash-Next reports are CMP 170HX rigs."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,542,473 tokens = 21 x 262K / 38 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,853,624 tokens = 10 x 262K / 19 x 131K) and its runs do not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,542,473 tokens = 21 x 262K / 38 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,853,624 tokens = 10 x 262K / 19 x 131K) and its runs do not qualify FP8.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
     "max-num-seqs is capped at the 131K-session fit and at 32 so admitted sessions stay resident.",
@@ -2312,7 +2312,7 @@
     "None: no A100 run report exists; the only sm_80 Flash-Next reports are CMP 170HX rigs."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 14,552,736 tokens = 55 x 262K / 102 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (7,703,288 tokens = 28 x 262K / 52 x 131K) and its runs do not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 14,552,736 tokens = 55 x 262K / 102 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (7,703,288 tokens = 28 x 262K / 52 x 131K) and its runs do not qualify FP8.",
     "A100 80 GB cards (SXM or PCIe) report P2P over NVLink / PCIe: default P2P=on.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
@@ -2416,7 +2416,7 @@
     "FP8 KV is now the default: the runs above were BF16 KV and labelled the row testing (CMP 170HX, P2P off) on BF16; they do not qualify FP8, so the FP8 row is untested."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 3,475,280 tokens = 13 x 262K / 24 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,790,069 tokens = 6 x 262K / 12 x 131K) and its runs do not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 3,475,280 tokens = 13 x 262K / 24 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,790,069 tokens = 6 x 262K / 12 x 131K) and its runs do not qualify FP8.",
     "170HX VRAM is a profile axis: 64 GB (dual-rank 8 GB SKU), 32 GB (single-rank) and 40 GB (10 GB SKU). The Gen2 x16 link is ~6.2-6.7 GB/s per card and shares traffic with the PLE pull (decode cost unmeasured). Community recipes cap the cards at 140-180 W and report Xid 31 / 79 events.",
     "Stock 170HX has canAccessPeer=0 (host-staged copies); direct P2P needs 4+ BAR1 driver patches and a BIOS placement fix (community BAR1 patch work for CMP 170HX). Default mode is P2P=off.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
@@ -2519,7 +2519,7 @@
     "Community: DUFRelic/qwen38-flash-next-recipe (2026-10-04): 2x CMP 170HX, stock vLLM 0.30.0, PP2 TP1, MTP k=3, BF16 KV (its pinned QSA path rejects fp8), P2P on via BAR1 patches, seqs 8, 262,144 context: 133 tok/s at c1, 245 aggregate at c4; batched send/recv patch against cold-start stalls."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 2,370,218 tokens = 9 x 262K / 16 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,219,697 tokens = 4 x 262K / 8 x 131K) and its runs do not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 2,370,218 tokens = 9 x 262K / 16 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,219,697 tokens = 4 x 262K / 8 x 131K) and its runs do not qualify FP8.",
     "170HX VRAM is a profile axis: 64 GB (dual-rank 8 GB SKU), 32 GB (single-rank) and 40 GB (10 GB SKU). The Gen2 x16 link is ~6.2-6.7 GB/s per card and shares traffic with the PLE pull (decode cost unmeasured). Community recipes cap the cards at 140-180 W and report Xid 31 / 79 events.",
     "Stock 170HX has canAccessPeer=0 (host-staged copies); direct P2P needs 4+ BAR1 driver patches and a BIOS placement fix (community BAR1 patch work for CMP 170HX). Default mode is P2P=off.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
@@ -2616,7 +2616,7 @@
     "Community: DUFRelic/qwen38-flash-next-recipe (2026-10-04): 2x CMP 170HX, stock vLLM 0.30.0, PP2 TP1, MTP k=3, BF16 KV (its pinned QSA path rejects fp8), P2P on via BAR1 patches, seqs 8, 262,144 context: 133 tok/s at c1, 245 aggregate at c4; batched send/recv patch against cold-start stalls."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 913,863 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (469,674 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 913,863 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (469,674 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8.",
     "170HX VRAM is a profile axis: 64 GB (dual-rank 8 GB SKU), 32 GB (single-rank) and 40 GB (10 GB SKU). The Gen2 x16 link is ~6.2-6.7 GB/s per card and shares traffic with the PLE pull (decode cost unmeasured). Community recipes cap the cards at 140-180 W and report Xid 31 / 79 events.",
     "Stock 170HX has canAccessPeer=0 (host-staged copies); direct P2P needs 4+ BAR1 driver patches and a BIOS placement fix (community BAR1 patch work for CMP 170HX). Default mode is P2P=off.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
@@ -2721,7 +2721,7 @@
     "Community: DUFRelic/qwen38-flash-next-recipe (2026-10-04): 2x CMP 170HX, stock vLLM 0.30.0, PP2 TP1, MTP k=3, BF16 KV (its pinned QSA path rejects fp8), P2P on via BAR1 patches, seqs 8, 262,144 context: 133 tok/s at c1, 245 aggregate at c4; batched send/recv patch against cold-start stalls."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 4,121,486 tokens = 15 x 262K / 28 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,122,638 tokens = 7 x 262K / 14 x 131K) and its runs do not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 4,121,486 tokens = 15 x 262K / 28 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,122,638 tokens = 7 x 262K / 14 x 131K) and its runs do not qualify FP8.",
     "170HX VRAM is a profile axis: 64 GB (dual-rank 8 GB SKU), 32 GB (single-rank) and 40 GB (10 GB SKU). The Gen2 x16 link is ~6.2-6.7 GB/s per card and shares traffic with the PLE pull (decode cost unmeasured). Community recipes cap the cards at 140-180 W and report Xid 31 / 79 events.",
     "Stock 170HX has canAccessPeer=0 (host-staged copies); direct P2P needs 4+ BAR1 driver patches and a BIOS placement fix (community BAR1 patch work for CMP 170HX). Default mode is P2P=off.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
@@ -2824,7 +2824,7 @@
     "FP8 KV is now the default: the runs above were BF16 KV and labelled the row testing (CMP 170HX, P2P off) on BF16; they do not qualify FP8, so the FP8 row is untested."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 9,007,559 tokens = 34 x 262K / 61 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (4,638,492 tokens = 17 x 262K / 31 x 131K) and its runs do not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 9,007,559 tokens = 34 x 262K / 61 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (4,638,492 tokens = 17 x 262K / 31 x 131K) and its runs do not qualify FP8.",
     "170HX VRAM is a profile axis: 64 GB (dual-rank 8 GB SKU), 32 GB (single-rank) and 40 GB (10 GB SKU). The Gen2 x16 link is ~6.2-6.7 GB/s per card and shares traffic with the PLE pull (decode cost unmeasured). Community recipes cap the cards at 140-180 W and report Xid 31 / 79 events.",
     "Stock 170HX has canAccessPeer=0 (host-staged copies); direct P2P needs 4+ BAR1 driver patches and a BIOS placement fix (community BAR1 patch work for CMP 170HX). Default mode is P2P=off.",
     "The release wheel covers sm_80, sm_86 and sm_89; a source build needs 8.0 in TORCH_CUDA_ARCH_LIST. WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
@@ -4682,7 +4682,7 @@
     "None: swift1.5 has not run on this hardware (the vanilla row fn-quad-24g-sm80 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 921,248 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (486,838 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 921,248 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (486,838 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
@@ -4748,7 +4748,7 @@
     "None: swift1.5 has not run on this hardware (the vanilla row fn-sm80-80g-x1 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 670,339 tokens = 2 x 262K / 4 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (344,532 tokens = 1 x 262K / 2 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 670,339 tokens = 2 x 262K / 4 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (344,532 tokens = 1 x 262K / 2 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
@@ -4854,7 +4854,7 @@
     "None: swift1.5 has not run on this hardware (the vanilla row fn-sm80-80g-x2-tp2 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,632,351 tokens = 21 x 262K / 39 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,980,951 tokens = 11 x 262K / 20 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,632,351 tokens = 21 x 262K / 39 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,980,951 tokens = 11 x 262K / 20 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
@@ -4940,7 +4940,7 @@
     "None: swift1.5 has not run on this hardware (the vanilla row fn-sm80-80g-x2-pp2 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,542,473 tokens = 21 x 262K / 38 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,853,624 tokens = 10 x 262K / 19 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,542,473 tokens = 21 x 262K / 38 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,853,624 tokens = 10 x 262K / 19 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
@@ -5053,7 +5053,7 @@
     "None: swift1.5 has not run on this hardware (the vanilla row fn-sm80-80g-x4-tp2pp2 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 14,552,736 tokens = 55 x 262K / 102 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (7,703,288 tokens = 28 x 262K / 52 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 14,552,736 tokens = 55 x 262K / 102 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (7,703,288 tokens = 28 x 262K / 52 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
@@ -5149,7 +5149,7 @@
     "FP8 KV is now the default: the runs above were BF16 KV and labelled the row testing (CMP 170HX, P2P off) on BF16; they do not qualify FP8, so the FP8 row is untested."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 3,475,280 tokens = 13 x 262K / 24 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,790,069 tokens = 6 x 262K / 12 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 3,475,280 tokens = 13 x 262K / 24 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,790,069 tokens = 6 x 262K / 12 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
@@ -5245,7 +5245,7 @@
     "None: swift1.5 has not run on this hardware (the vanilla row fn-sm80-32g-x4-pp4 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 2,370,218 tokens = 9 x 262K / 16 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,219,697 tokens = 4 x 262K / 8 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 2,370,218 tokens = 9 x 262K / 16 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,219,697 tokens = 4 x 262K / 8 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
@@ -5336,7 +5336,7 @@
     "None: swift1.5 has not run on this hardware (the vanilla row fn-sm80-32g-x3-pp3 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 913,863 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (469,674 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 913,863 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (469,674 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
@@ -5435,7 +5435,7 @@
     "None: swift1.5 has not run on this hardware (the vanilla row fn-sm80-40g-x4-pp4 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 4,121,486 tokens = 15 x 262K / 28 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,122,638 tokens = 7 x 262K / 14 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 4,121,486 tokens = 15 x 262K / 28 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,122,638 tokens = 7 x 262K / 14 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
@@ -5989,7 +5989,7 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-quad-24g-sm80 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 921,248 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (486,838 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 921,248 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (486,838 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
@@ -6055,7 +6055,7 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-sm80-80g-x1 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 670,339 tokens = 2 x 262K / 4 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (344,532 tokens = 1 x 262K / 2 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 670,339 tokens = 2 x 262K / 4 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (344,532 tokens = 1 x 262K / 2 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
@@ -6161,7 +6161,7 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-sm80-80g-x2-tp2 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,632,351 tokens = 21 x 262K / 39 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,980,951 tokens = 11 x 262K / 20 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,632,351 tokens = 21 x 262K / 39 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,980,951 tokens = 11 x 262K / 20 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
@@ -6247,7 +6247,7 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-sm80-80g-x2-pp2 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,542,473 tokens = 21 x 262K / 38 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,853,624 tokens = 10 x 262K / 19 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,542,473 tokens = 21 x 262K / 38 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,853,624 tokens = 10 x 262K / 19 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
@@ -6360,7 +6360,7 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-sm80-80g-x4-tp2pp2 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 14,552,736 tokens = 55 x 262K / 102 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (7,703,288 tokens = 28 x 262K / 52 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 14,552,736 tokens = 55 x 262K / 102 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (7,703,288 tokens = 28 x 262K / 52 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
@@ -6454,7 +6454,7 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-sm80-64g-x2-pp2 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 3,475,280 tokens = 13 x 262K / 24 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,790,069 tokens = 6 x 262K / 12 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 3,475,280 tokens = 13 x 262K / 24 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,790,069 tokens = 6 x 262K / 12 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
@@ -6550,7 +6550,7 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-sm80-32g-x4-pp4 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 2,370,218 tokens = 9 x 262K / 16 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,219,697 tokens = 4 x 262K / 8 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 2,370,218 tokens = 9 x 262K / 16 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,219,697 tokens = 4 x 262K / 8 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
@@ -6641,7 +6641,7 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-sm80-32g-x3-pp3 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 913,863 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (469,674 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 913,863 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (469,674 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
@@ -6740,7 +6740,7 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-sm80-40g-x4-pp4 is itself untested)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 4,121,486 tokens = 15 x 262K / 28 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,122,638 tokens = 7 x 262K / 14 x 131K) and its runs do not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 4,121,486 tokens = 15 x 262K / 28 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: \u26ab untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,122,638 tokens = 7 x 262K / 14 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
@@ -6749,30 +6749,105 @@
    "title": "flash-next on 8 x 48 GB sm_89, TP2 x PP4 + EP",
    "status": "untested",
    "rank": 1,
-   "match": {"arch": ["sm_89"], "cards": 8, "vram_gib": 48, "p2p": "any"},
-   "layout": {"tp": 2, "pp": 4, "ep": true, "partition": [12, 12, 12, 12]},
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 8,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 4,
+    "ep": true,
+    "partition": [
+     12,
+     12,
+     12,
+     12
+    ]
+   },
    "serve": {
-    "max_num_seqs": 32, "max_num_batched_tokens": 1024, "kv_cache_dtype": "fp8_e4m3",
-    "kv_cache_memory": 33549189120, "pin_vram_gib": 44,
-    "capture_sizes": [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48, 64, 80, 96, 112, 128]
+    "max_num_seqs": 32,
+    "max_num_batched_tokens": 1024,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 33549189120,
+    "pin_vram_gib": 44,
+    "capture_sizes": [
+     1,
+     2,
+     3,
+     4,
+     6,
+     8,
+     12,
+     16,
+     24,
+     32,
+     40,
+     48,
+     64,
+     80,
+     96,
+     112,
+     128
+    ]
    },
    "interconnect": {
     "default": "off",
     "modes": {
-     "off": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_DISABLE": "1", "NCCL_ALGO": "Ring", "NCCL_PROTO": "LL128"},
-             "unset": ["NCCL_P2P_LEVEL", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"], "disable_custom_all_reduce": true},
-     "on": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_LEVEL": "SYS", "NCCL_PROTO": "Simple", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"},
-            "unset": ["NCCL_P2P_DISABLE", "NCCL_ALGO"], "disable_custom_all_reduce": true}
+     "off": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "NCCL_ALGO": "Ring",
+       "NCCL_PROTO": "LL128"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"
+      ],
+      "disable_custom_all_reduce": true
+     },
+     "on": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_LEVEL": "SYS",
+       "NCCL_PROTO": "Simple",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_DISABLE",
+       "NCCL_ALGO"
+      ],
+      "disable_custom_all_reduce": true
+     }
     }
    },
-   "cuda_visible_devices": "0,1,2,3,4,5,6,7", "warm": 0,
+   "cuda_visible_devices": "0,1,2,3,4,5,6,7",
+   "warm": 0,
    "capacity": {
-    "estimate": true, "pin_gib": 31.25, "kv_blocks": 3555, "pool_tokens": 12939719,
-    "fit_262k": 48, "fit_131k": 86, "bytes_per_block_mib": [6.8, 6.8, 6.8, 9],
+    "estimate": true,
+    "pin_gib": 31.25,
+    "kv_blocks": 3555,
+    "pool_tokens": 12939719,
+    "fit_262k": 48,
+    "fit_131k": 86,
+    "bytes_per_block_mib": [
+     6.8,
+     6.8,
+     6.8,
+     9
+    ],
     "basis": "44 GiB usable budget - 9.70 GiB derived binding weights - (2.75 + 0.30) GiB overhead at 32 sequences = 31.25 GiB, rounded down to 3555 whole 9437184-byte blocks. Uses the fn-octo-3090-tp2pp4 geometry and weight estimate."
    },
-   "evidence": ["No flash-next boot on this hardware."],
-   "notes": ["Pool fit is before the 32-sequence admission cap."]
+   "evidence": [
+    "No flash-next boot on this hardware."
+   ],
+   "notes": [
+    "Pool fit is before the 32-sequence admission cap."
+   ]
   },
   {
    "id": "fn-swift1.5-8x48g-tp2pp4-sm89",
@@ -6780,30 +6855,105 @@
    "status": "untested",
    "rank": 100,
    "checkpoint": "swift1.5",
-   "match": {"arch": ["sm_89"], "cards": 8, "vram_gib": 48, "p2p": "any"},
-   "layout": {"tp": 2, "pp": 4, "ep": true, "partition": [12, 12, 12, 12]},
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 8,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 4,
+    "ep": true,
+    "partition": [
+     12,
+     12,
+     12,
+     12
+    ]
+   },
    "serve": {
-    "max_num_seqs": 32, "max_num_batched_tokens": 1024, "kv_cache_dtype": "fp8_e4m3",
-    "kv_cache_memory": 33549189120, "pin_vram_gib": 44,
-    "capture_sizes": [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48, 64, 80, 96, 112, 128]
+    "max_num_seqs": 32,
+    "max_num_batched_tokens": 1024,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 33549189120,
+    "pin_vram_gib": 44,
+    "capture_sizes": [
+     1,
+     2,
+     3,
+     4,
+     6,
+     8,
+     12,
+     16,
+     24,
+     32,
+     40,
+     48,
+     64,
+     80,
+     96,
+     112,
+     128
+    ]
    },
    "interconnect": {
     "default": "off",
     "modes": {
-     "off": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_DISABLE": "1", "NCCL_ALGO": "Ring", "NCCL_PROTO": "LL128"},
-             "unset": ["NCCL_P2P_LEVEL", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"], "disable_custom_all_reduce": true},
-     "on": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_LEVEL": "SYS", "NCCL_PROTO": "Simple", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"},
-            "unset": ["NCCL_P2P_DISABLE", "NCCL_ALGO"], "disable_custom_all_reduce": true}
+     "off": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "NCCL_ALGO": "Ring",
+       "NCCL_PROTO": "LL128"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"
+      ],
+      "disable_custom_all_reduce": true
+     },
+     "on": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_LEVEL": "SYS",
+       "NCCL_PROTO": "Simple",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_DISABLE",
+       "NCCL_ALGO"
+      ],
+      "disable_custom_all_reduce": true
+     }
     }
    },
-   "cuda_visible_devices": "0,1,2,3,4,5,6,7", "warm": 0,
+   "cuda_visible_devices": "0,1,2,3,4,5,6,7",
+   "warm": 0,
    "capacity": {
-    "estimate": true, "pin_gib": 31.25, "kv_blocks": 3555, "pool_tokens": 12939719,
-    "fit_262k": 48, "fit_131k": 86, "bytes_per_block_mib": [6.8, 6.8, 6.8, 9],
+    "estimate": true,
+    "pin_gib": 31.25,
+    "kv_blocks": 3555,
+    "pool_tokens": 12939719,
+    "fit_262k": 48,
+    "fit_131k": 86,
+    "bytes_per_block_mib": [
+     6.8,
+     6.8,
+     6.8,
+     9
+    ],
     "basis": "44 GiB usable budget - 9.70 GiB derived binding weights - (2.75 + 0.30) GiB overhead at 32 sequences = 31.25 GiB, rounded down to 3555 whole 9437184-byte blocks. Uses the fn-octo-3090-tp2pp4 geometry and weight estimate."
    },
-   "evidence": ["No swift1.5 boot on this hardware."],
-   "notes": ["Pool fit is before the 32-sequence admission cap."]
+   "evidence": [
+    "No swift1.5 boot on this hardware."
+   ],
+   "notes": [
+    "Pool fit is before the 32-sequence admission cap."
+   ]
   },
   {
    "id": "fn-swift1.5-huihui-8x48g-tp2pp4-sm89",
@@ -6811,66 +6961,362 @@
    "status": "untested",
    "rank": 100,
    "checkpoint": "swift1.5-huihui",
-   "match": {"arch": ["sm_89"], "cards": 8, "vram_gib": 48, "p2p": "any"},
-   "layout": {"tp": 2, "pp": 4, "ep": true, "partition": [12, 12, 12, 12]},
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 8,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 4,
+    "ep": true,
+    "partition": [
+     12,
+     12,
+     12,
+     12
+    ]
+   },
    "serve": {
-    "max_num_seqs": 32, "max_num_batched_tokens": 1024, "kv_cache_dtype": "fp8_e4m3",
-    "kv_cache_memory": 33549189120, "pin_vram_gib": 44,
-    "capture_sizes": [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48, 64, 80, 96, 112, 128]
+    "max_num_seqs": 32,
+    "max_num_batched_tokens": 1024,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 33549189120,
+    "pin_vram_gib": 44,
+    "capture_sizes": [
+     1,
+     2,
+     3,
+     4,
+     6,
+     8,
+     12,
+     16,
+     24,
+     32,
+     40,
+     48,
+     64,
+     80,
+     96,
+     112,
+     128
+    ]
    },
    "interconnect": {
     "default": "off",
     "modes": {
-     "off": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_DISABLE": "1", "NCCL_ALGO": "Ring", "NCCL_PROTO": "LL128"},
-             "unset": ["NCCL_P2P_LEVEL", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"], "disable_custom_all_reduce": true},
-     "on": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_LEVEL": "SYS", "NCCL_PROTO": "Simple", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"},
-            "unset": ["NCCL_P2P_DISABLE", "NCCL_ALGO"], "disable_custom_all_reduce": true}
+     "off": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "NCCL_ALGO": "Ring",
+       "NCCL_PROTO": "LL128"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"
+      ],
+      "disable_custom_all_reduce": true
+     },
+     "on": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_LEVEL": "SYS",
+       "NCCL_PROTO": "Simple",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_DISABLE",
+       "NCCL_ALGO"
+      ],
+      "disable_custom_all_reduce": true
+     }
     }
    },
-   "cuda_visible_devices": "0,1,2,3,4,5,6,7", "warm": 0,
+   "cuda_visible_devices": "0,1,2,3,4,5,6,7",
+   "warm": 0,
    "capacity": {
-    "estimate": true, "pin_gib": 31.25, "kv_blocks": 3555, "pool_tokens": 12939719,
-    "fit_262k": 48, "fit_131k": 86, "bytes_per_block_mib": [6.8, 6.8, 6.8, 9],
+    "estimate": true,
+    "pin_gib": 31.25,
+    "kv_blocks": 3555,
+    "pool_tokens": 12939719,
+    "fit_262k": 48,
+    "fit_131k": 86,
+    "bytes_per_block_mib": [
+     6.8,
+     6.8,
+     6.8,
+     9
+    ],
     "basis": "44 GiB usable budget - 9.70 GiB derived binding weights - (2.75 + 0.30) GiB overhead at 32 sequences = 31.25 GiB, rounded down to 3555 whole 9437184-byte blocks. Uses the fn-octo-3090-tp2pp4 geometry and weight estimate."
    },
-   "evidence": ["No swift1.5-huihui boot on this hardware."],
-   "notes": ["Pool fit is before the 32-sequence admission cap."]
+   "evidence": [
+    "No swift1.5-huihui boot on this hardware."
+   ],
+   "notes": [
+    "Pool fit is before the 32-sequence admission cap."
+   ]
   },
   {
    "id": "fn-4x48g-tp4-sm89",
    "title": "flash-next on 4 x 48 GB sm_89, TP4 x PP1, fp8 KV",
    "status": "untested",
    "rank": 2,
-   "match": {"arch": ["sm_89"], "cards": 4, "vram_gib": 48, "p2p": "any"},
-   "layout": {"tp": 4, "pp": 1, "ep": false, "partition": null},
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 4,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": null
+   },
    "serve": {
-    "max_num_seqs": 16, "max_num_batched_tokens": 1024, "kv_cache_dtype": "fp8_e4m3",
-    "kv_cache_memory": 25211437056, "pin_vram_gib": 44,
-    "capture_sizes": [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48, 64]
+    "max_num_seqs": 16,
+    "max_num_batched_tokens": 1024,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 25211437056,
+    "pin_vram_gib": 44,
+    "capture_sizes": [
+     1,
+     2,
+     3,
+     4,
+     6,
+     8,
+     12,
+     16,
+     24,
+     32,
+     40,
+     48,
+     64
+    ]
    },
    "interconnect": {
     "default": "off",
     "modes": {
-     "on": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_LEVEL": "SYS", "NCCL_PROTO": "Simple", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"},
-            "unset": [], "disable_custom_all_reduce": true},
-     "off": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_DISABLE": "1"},
-             "unset": ["NCCL_P2P_LEVEL", "NCCL_PROTO", "NCCL_ALGO", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"], "disable_custom_all_reduce": true},
-     "ipc": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_DISABLE": "1", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"},
-             "unset": ["NCCL_P2P_LEVEL", "NCCL_PROTO", "NCCL_ALGO", "NCCL_SHM_DISABLE"], "disable_custom_all_reduce": true}
+     "on": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_LEVEL": "SYS",
+       "NCCL_PROTO": "Simple",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [],
+      "disable_custom_all_reduce": true
+     },
+     "off": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"
+      ],
+      "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
+      ],
+      "disable_custom_all_reduce": true
+     }
     }
    },
-   "cuda_visible_devices": "0,1,2,3", "warm": 0,
+   "cuda_visible_devices": "0,1,2,3",
+   "warm": 0,
    "capacity": {
-    "estimate": true, "pin_gib": 23.48, "kv_blocks": 822, "pool_tokens": 3074574,
-    "fit_262k": 11, "fit_131k": 21, "bytes_per_block_mib": [29.25],
+    "estimate": true,
+    "pin_gib": 23.48,
+    "kv_blocks": 822,
+    "pool_tokens": 3074574,
+    "fit_262k": 11,
+    "fit_131k": 21,
+    "bytes_per_block_mib": [
+     29.25
+    ],
     "basis": "44 GiB usable budget - 17.50 GiB derived rank-local weights (67.6 GiB non-PLE / 4 = 16.9, plus replicated tensors and the draft head) - (2.75 + 0.25) GiB overhead at 16 sequences = 23.50 GiB, rounded down to 822 whole 30,670,848-byte blocks (13 QSA layers x (2.0 MiB fp8 K+V, one head per rank + 0.25 MiB compressed key) = 29.25 MiB). Engine-truth probe: tests/v1/test_qsa_sm80_capacity.py harness at tp=4, pp=1."
    },
-   "evidence": ["No flash-next boot on this hardware; GitHub #19 asks for TP4 x PP1 on 4 x 48 GB Ada."],
+   "evidence": [
+    "No flash-next boot on this hardware; GitHub #19 asks for TP4 x PP1 on 4 x 48 GB Ada."
+   ],
    "notes": [
     "An alternative to the default fn-4x48g-tp2pp2-sm89 (rank 1): select it with --tp 4 or --profile fn-4x48g-tp4-sm89. TP4 keeps one QSA KV head per rank with two copies of each head across the group, so its pool is smaller than the TP2xPP2 default.",
     "Pool fit is before the 16-sequence admission cap. An L40S reports ~45 GiB and the 44 GiB pin basis already covers it. KV_BYTES is a per-card pin estimate: after a pool-only boot read the logged pool and adjust in 0.25 GiB steps (lower it if the boot OOMs).",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only. The standard custom all-reduce is disabled in every P2P mode (PCIe-only GPUs above two); P2P=ipc and P2P=on need peer access across all four TP ranks. MTP K stays 3 (the shipped recipe); TP4 x PP1 with EP off is unqualified on this engine."
    ]
+  },
+  {
+   "id": "fn-quad-3090-nvlink-pairs",
+   "title": "4 x RTX 3090 24 GB, P2P, TP2xPP2+EP",
+   "status": "tested",
+   "rank": 1,
+   "latency": false,
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 4,
+    "vram_gib": 24,
+    "p2p": "on",
+    "tested_gpu_names": [
+     "RTX 3090$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ],
+    "link": "nvlink"
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": true,
+    "partition": [
+     25,
+     23
+    ]
+   },
+   "serve": {
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 1024,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 4100000000,
+    "capture_sizes": [
+     1,
+     2,
+     3,
+     4,
+     6,
+     8,
+     12,
+     16,
+     24,
+     32
+    ],
+    "kv_alt": {
+     "bfloat16": {
+      "archs": [
+       "sm_86"
+      ],
+      "max_num_seqs": 3,
+      "capacity": {
+       "estimate": true,
+       "basis": "Estimate: same layout and per-card KV pin as fn-quad-24g-sm80, bf16 KV, whose pool comes from the engine's own get_kv_cache_configs on per-stage specs; not measured on this hardware.",
+       "pin_gib": 3.82,
+       "kv_blocks": 131,
+       "pool_tokens": 486838,
+       "fit_262k": 1,
+       "fit_131k": 3,
+       "bytes_per_block_mib": [
+        28,
+        29.8
+       ]
+      }
+     }
+    },
+    "dflash2": {
+     "partition": [
+      24,
+      24
+     ],
+     "max_num_batched_tokens": 2048,
+     "kv_cache_memory": 3630000000,
+     "kv_blocks": 256,
+     "basis": "Measured 2026-11-12 UTC on the reference host: DFlash2 drafter, PP split 24/24, chunk 2048, prefill runs on (budget 2080), KV pin 3,630,000,000 B (256 whole blocks of 14,155,776 B), engine pool 815,203 tokens (3.11x at 262,144), engine fit 3 x 262K / 5 x 131K; boot, an 8 MP image alone and during a cold 131K prefill (both answered) and a cold 262K send (passed), lowest free memory over the boot 846 MiB on the tighter cards (total minus used; floor 524). With PREFILL_RUNS=0 the same pin gives 825,268 (derived, 81 blocks per request; not booted). History: qualified 2026-10-22 at 3,468,165,120 B (pool 789,668); the pin moved because the prefill runs' step budget costs the drafter's sliding-window layers one block per request (780,038 at the old pin with the runs on).",
+     "pool_tokens": 815203,
+     "fit_262k": 3
+    },
+    "kv_tier_seqs": {
+     "max_num_seqs": 24,
+     "min_gib_per_rank": 12,
+     "status": "tested",
+     "basis": "Experimental, merlin serve --swarm: 24 sequences with the KV RAM cache at >= 12 GiB per rank (48g on four ranks), the size qualified on the reference host (4 x RTX 3090, P2P on); 2 x L_max = 6.3 GiB per rank is the floor below it. The cache alone does not raise the cap: the row keeps its 3.0.0 cap of 8."
+    }
+   },
+   "interconnect": {
+    "modes": {
+     "on": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_LEVEL": "SYS",
+       "NCCL_PROTO": "Simple",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [],
+      "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
+      ],
+      "disable_custom_all_reduce": true
+     }
+    },
+    "default": "on"
+   },
+   "cuda_visible_devices": "0,1,2,3",
+   "warm": 1,
+   "capacity": {
+    "estimate": false,
+    "basis": "Measured on every boot on the reference host (--kv-cache-memory 4100000000 per rank).",
+    "pin_gib": 3.82,
+    "kv_blocks": 248,
+    "pool_tokens": 924993,
+    "fit_262k": 3,
+    "fit_131k": 6,
+    "bytes_per_block_mib": [
+     14,
+     15.8
+    ]
+   },
+   "evidence": [
+    "Qualified on the reference host: the v3.0.0 release check (4 x RTX 3090 at 220 W, P2P over the aikitoria open-kernel-module patch, host RAM 96 GB); pool 924,993 on every v2.5.1 / v3.0.0 boot."
+   ],
+   "notes": [
+    "Reference profile: models/flash-next/serve.sh runs this row.",
+    "Design point 3 x 262K / 6 x 131K resident; --max-num-seqs 8 is the admission cap and stays 8.",
+    "Layer partition 25,23 is capacity-optimal: 26/22 drops the pool to 857,585 (5 x 131K) and 24/24 to 739,100. It stays 25,23.",
+    "Four-card draft head on (VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1, VLLM_MERLIN_DRAFT_HEAD_KERNEL=1): measured on this row (4 x RTX 3090) with the same tokens, unchanged draft acceptance and the same pool (924,993). Export either word =0 to turn it off. This row only; no other Flash-Next row was measured.",
+    "Stargate NVLink-pairs variant (MERLIN_NVLINK_PROFILES=1): enforces NVLink-contiguous TP2 groups inside TP2xPP2 while retaining 3.0.2.3 four-card draft head."
+   ],
+   "acceptance": "None: this row is the tested one.",
+   "env": {
+    "VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD": "1",
+    "VLLM_MERLIN_DRAFT_HEAD_KERNEL": "1"
+   },
+   "p2p_on_env": {
+    "NCCL_P2P_LEVEL": "NVL",
+    "NCCL_PROTO": ""
+   }
   }
  ],
  "checkpoints": {
