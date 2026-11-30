@@ -3138,13 +3138,20 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     env["CUDA_VISIBLE_DEVICES"] = gpus
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     required = p["match"]["p2p"]
-    p2p_mode = _knob(env, "P2P", "off" if required == "any" else required, True)
+    nvlink_comm = p.get("p2p_on_env") if p["match"].get("link") == "nvlink" else None
+    if nvlink_comm and env.get("MERLIN_NVLINK_PROFILES") != "1":
+        raise LaunchError(f"{p['id']} requires MERLIN_NVLINK_PROFILES=1", 2)
+    default_p2p = "on" if nvlink_comm else ("off" if required == "any" else required)
+    p2p_mode = _knob(env, "P2P", default_p2p, True)
     if required == "on" and p2p_mode != "on":
         raise LaunchError(f"P2P={p2p_mode}: {p['id']} is P2P-on only", 2)
     comm_inherited = _clear_comm_env(env)
     if p2p_mode == "on":
         env["VLLM_SKIP_P2P_CHECK"], env["NCCL_P2P_LEVEL"], env["NCCL_PROTO"] = "1", "SYS", "Simple"
         env["VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"] = "1"
+        if nvlink_comm:
+            for var, val in nvlink_comm.items():
+                env[var] = val
     elif p2p_mode == "off":
         env["NCCL_P2P_DISABLE"] = "1"
     else:

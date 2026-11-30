@@ -273,20 +273,51 @@
   {
    "id": "hy4flash-4x48g-tp2pp2-sm89",
    "title": "Hy4 Flash W4A16 on 4 x 48 GB sm_89, TP2 x PP2 + EP, DCP2",
-   "status": "untested", "auto_select": true,
-   "match": {"arch": ["sm_89"], "cards": 4, "vram_gib": 48, "p2p": "any"},
-   "launcher": {"path": null},
-   "layout": {"tp": 2, "pp": 2, "ep": true, "partition": [21, 21]},
+   "status": "untested",
+   "auto_select": true,
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 4,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": true,
+    "partition": [
+     21,
+     21
+    ]
+   },
    "serve": {
-    "tensor_parallel": 2, "pipeline_parallel": 2, "decode_context_parallel_size": 2,
-    "cp_kv_cache_interleave_size": 64, "block_size": 64, "kv_cache_dtype": "fp8_ds_mla",
-    "kv_cache_memory": 21300000000, "pin_vram_gib": 44,
-    "dfly_spec": {"use_local_argmax_reduction": true},
+    "tensor_parallel": 2,
+    "pipeline_parallel": 2,
+    "decode_context_parallel_size": 2,
+    "cp_kv_cache_interleave_size": 64,
+    "block_size": 64,
+    "kv_cache_dtype": "fp8_ds_mla",
+    "kv_cache_memory": 21300000000,
+    "pin_vram_gib": 44,
+    "dfly_spec": {
+     "use_local_argmax_reduction": true
+    },
     "max_num_seqs": 8,
-    "max_num_batched_tokens": 1024, "long_prefill_token_threshold": 0, "max_model_len": 262144
+    "max_num_batched_tokens": 1024,
+    "long_prefill_token_threshold": 0,
+    "max_model_len": 262144
    },
    "capacity": {
-    "estimate": true, "kv_blocks": 84556, "pool_tokens": 8113414, "fit_131k": 57, "fit_262k": 30,
+    "estimate": true,
+    "kv_blocks": 84556,
+    "pool_tokens": 8113414,
+    "fit_131k": 57,
+    "fit_262k": 30,
     "basis": "Four-card layout: PP0 19.98 GiB. PP1 19.82 + 1698693120 B of restored experts = 21.402 GiB. 44 - 21.402 - 2.75 = 19.848 GiB, rounded down to 21.3 GB. With the two-card split PP0 binds: 44 - 19.98 - 2.75 = 21.27 GiB, or 22.8 GB. A community report of 32K without a drafter: W4A16 pools 2219960 at TP2 x PP2 and 1369636 at TP4. Our estimate uses 251904 B/block, 2732 blocks/request and a 524 MiB free floor within the overhead."
    },
    "env": {
@@ -305,7 +336,9 @@
     "MERLIN_HY4_INDEXER_CAST_REUSE": "1",
     "MERLIN_HY4_MLA_OUTPUT_BUFFER": "1"
    },
-   "evidence": ["Community settings: https://github.com/halt95/merlin-engine/issues/16"],
+   "evidence": [
+    "Community settings: https://github.com/halt95/merlin-engine/issues/16"
+   ],
    "notes": [
     "Resident experts, FP8 Engram in host RAM, BF16 DFly2 K=3. Admission cap 8.",
     "3.0.2.3 generic decode switches added; not run on this hardware"
@@ -314,20 +347,51 @@
   {
    "id": "hy4flash-8x48g-tp4pp2-sm89",
    "title": "Hy4 Flash W4A16 on 8 x 48 GB sm_89, TP4 x PP2 + EP, DCP2",
-   "status": "untested", "auto_select": true,
-   "match": {"arch": ["sm_89"], "cards": 8, "vram_gib": 48, "p2p": "any"},
-   "launcher": {"path": null},
-   "layout": {"tp": 4, "pp": 2, "ep": true, "partition": [21, 21]},
+   "status": "untested",
+   "auto_select": true,
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 8,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 2,
+    "ep": true,
+    "partition": [
+     21,
+     21
+    ]
+   },
    "serve": {
-    "tensor_parallel": 4, "pipeline_parallel": 2, "decode_context_parallel_size": 2,
-    "cp_kv_cache_interleave_size": 64, "block_size": 64, "kv_cache_dtype": "fp8_ds_mla",
-    "kv_cache_memory": 32300000000, "pin_vram_gib": 44,
-    "dfly_spec": {"use_local_argmax_reduction": true},
+    "tensor_parallel": 4,
+    "pipeline_parallel": 2,
+    "decode_context_parallel_size": 2,
+    "cp_kv_cache_interleave_size": 64,
+    "block_size": 64,
+    "kv_cache_dtype": "fp8_ds_mla",
+    "kv_cache_memory": 32300000000,
+    "pin_vram_gib": 44,
+    "dfly_spec": {
+     "use_local_argmax_reduction": true
+    },
     "max_num_seqs": 8,
-    "max_num_batched_tokens": 1024, "long_prefill_token_threshold": 0, "max_model_len": 262144
+    "max_num_batched_tokens": 1024,
+    "long_prefill_token_threshold": 0,
+    "max_model_len": 262144
    },
    "capacity": {
-    "estimate": true, "kv_blocks": 128223, "pool_tokens": 12303400, "fit_131k": 86, "fit_262k": 46,
+    "estimate": true,
+    "kv_blocks": 128223,
+    "pool_tokens": 12303400,
+    "fit_131k": 86,
+    "fit_262k": 46,
     "basis": "EP4 estimate from hy4flash-octo-3090: 8.9 GiB experts + 2.2 GiB other weights at the upper end. 44 - 11.1 - 2.75 = 30.15 GiB, rounded down to 32.3 GB. TP4 shared expert width 1536 / 4 = 384 is aligned to 128. A community report of 32K without a drafter: FP8-pack TP4 x PP2 pool 2429960. Our estimate uses 251904 B/block, 2732 blocks/request and a 524 MiB free floor within the overhead."
    },
    "env": {
@@ -346,11 +410,118 @@
     "MERLIN_HY4_INDEXER_CAST_REUSE": "1",
     "MERLIN_HY4_MLA_OUTPUT_BUFFER": "1"
    },
-   "evidence": ["Community settings: https://github.com/halt95/merlin-engine/issues/16"],
+   "evidence": [
+    "Community settings: https://github.com/halt95/merlin-engine/issues/16"
+   ],
    "notes": [
     "Resident experts, FP8 Engram in host RAM, BF16 DFly2 K=3. Admission cap 8.",
     "3.0.2.3 generic decode switches added; not run on this hardware"
    ]
+  },
+  {
+   "id": "hy4flash-quad-3090-nvlink-pairs",
+   "title": "Hy4 Flash: 4 x RTX 3090 24 GB, TP2 x PP2 + EP (dual NVLink pairs)",
+   "status": "untested",
+   "auto_select": false,
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 4,
+    "vram_gib": 24,
+    "p2p": "any",
+    "link": "nvlink"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": true,
+    "partition": [
+     21,
+     21
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 2,
+    "decode_context_parallel_size": 2,
+    "cp_kv_cache_interleave_size": 64,
+    "block_size": 64,
+    "kv_cache_dtype": "fp8_ds_mla",
+    "kv_cache_memory": 1600000000,
+    "dfly_spec": {
+     "use_local_argmax_reduction": true
+    },
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 1024,
+    "long_prefill_token_threshold": 0,
+    "max_model_len": 262144,
+    "kv_tier_seqs": {
+     "max_num_seqs": 24,
+     "min_gib_per_rank": 3,
+     "status": "provisional",
+     "basis": "Candidate, not yet qualified on hardware: one 262K restore unit uses 2,048 latent + 512 IndexPool + 3 x 8 SWA host rows per rank. Add the resolved EAGLE proof pages at the accepted boundary. DFly2 aliases target KV; the aligned IndexPool ring is scratch. GPU KV pin and pool allocation are unchanged."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "kv_blocks": 6351,
+    "pool_tokens": 609398,
+    "fit_131k": 4,
+    "fit_262k": 2,
+    "basis": "Measured: the boot log reads 609,398 tokens (2.32x 262K) at KV_BYTES 1,600,000,000 (round), fp8_ds_mla, prefix caching on, chunk 1024, DFly2 K=3 and K=7. Engine block arithmetic: 1,600,000,000 // 251,904 B per block (6 sparse layers x 656 B x 64 tokens per card) = 6,351 blocks; a 262,144-token request holds 2,732 blocks per rank (2,516 MLA + indexer, 9 sliding-window groups x 24), so the fit is (6,351 - 1) // 2,733 = 2 x 262K (4 x 128K). The pin leaves at least 578 MiB total minus used on PP0 at idle after capture and at the warm-up peak (660 MiB at K=3); 1,700,000,000 left 478 MiB on PP0 at K=7, under the 524 MiB floor."
+   },
+   "evidence": [
+    "Derived from hy4flash-quad-3090 for dual-NVLink-pair 4x RTX 3090 hosts (TP2 inside each NV4 pair, PP2/EP across pairs via NCCL_P2P_LEVEL=NVL); requires MERLIN_NVLINK_PROFILES=1."
+   ],
+   "notes": [
+    "The pool at the 1,600,000,000 B pin is measured (609,398 tokens); the engine fit is 2 x 262K (4 x 128K), see capacity.",
+    "CHUNK default 1024 (every measured run of this row used 1024): forced sparse MQA under DCP gathers the chunk's queries per sparse layer, chunk x 32 heads x 1152 B = 37.7 MB at 1024 (302 MB at 8192, the cap).",
+    "DFly2 source layers 25/29/33/37/41 sit on stage 1 of the 21/21 split; PP_PARTITION must keep them on the last stage.",
+    "KV RAM cache and swarm: implementation candidate with DFly2; hardware qualification pending.",
+    "3.0.2.3 SE stack (D4K -6.3 % and D128K -6.2 % ms per step vs the 3.0.2.2 stack, n=2, floor 536 MiB; the run set MERLIN_HY4_ROUTER_DOWN_OVERLAP=1, but the overlap stood down on every layer because the BF16 GEMM wrapper was installed first, so the figure is the switches below without it, as shipped): ENGRAM_EARLY, BF16_GEMM, GATE_FP32, SELECT_TOPK_UNSORTED, INDEXER_CAST_REUSE, ENGRAM_QUERY_PACK, MLA_OUTPUT_BUFFER and PAIR_REDUCE on, and DFly2 with use_local_argmax_reduction (serve.dfly_spec). Export NAME=0 to turn one off.",
+    "router/down overlap is opt-in: it runs with the BF16 GEMM wrapper since 3.0.2.3 and logs its stand-down; no measured gain on the quad",
+    "3.0.2.2 speed defaults: the row's env turns on INDEXER_FAST, SWA_WINDOW_REUSE, LATENT_IPC, DFLY_GRAPHS, INDEXER_SELECT and COLD_EXPERTS_ADAPTIVE (a no-op without a cold-expert profile); K = 3. Export NAME=0 to turn one off. FUSE_IHC stays off.",
+    "Cold experts on by default from the row's env: layers 28/30/33 (PP1) at hot 0.375 with the calibrated profile hy4flash-p1-calibrated.json (decode counts over code, chat, zh, tool, math and long segments). Layer 26 stays fully GPU-resident. MERLIN_COLD_EXPERTS=0 turns it off, a profile path replaces it.",
+    "FUSED_ROUTER is opt-in (not bit-identical; the release's serial token compare matched without it).",
+    "SPARSE_DECODE is opt-in (MERLIN_HY4_SPARSE_DECODE=1): its ieee and split P modes are under accuracy qualification."
+   ],
+   "env": {
+    "MERLIN_COLD_EXPERTS": "tools/merlin/profiles/expert_hot/hy4flash-p1-calibrated.json",
+    "MERLIN_COLD_EXPERTS_LAYERS": "28,30,33",
+    "MERLIN_COLD_EXPERTS_HOT_FRAC": "0.375",
+    "MERLIN_HY4_INDEXER_FAST": "1",
+    "MERLIN_HY4_SWA_WINDOW_REUSE": "1",
+    "MERLIN_LATENT_IPC": "1",
+    "MERLIN_HY4_DFLY_GRAPHS": "1",
+    "MERLIN_HY4_INDEXER_SELECT": "1",
+    "MERLIN_COLD_EXPERTS_ADAPTIVE": "1",
+    "MERLIN_HY4_ENGRAM_EPILOGUE": "1",
+    "MERLIN_HY4_ENGRAM_LOOKUP_NORM": "1",
+    "MERLIN_HY4_ATTN_GATE": "1",
+    "MERLIN_HY4_DFLY_SKIP_UNUSED_CLEAR": "1",
+    "MERLIN_HY4_ADAPTIVE_GATHER_COPY": "1",
+    "MERLIN_HY4_SNAPSHOT_GATHER_COPY": "1",
+    "MERLIN_HY4_DCP_IPC": "1",
+    "MERLIN_HY4_DCP_IPC_INDEXER": "1",
+    "MERLIN_HY4_ENGRAM_EARLY": "1",
+    "MERLIN_HY4_BF16_GEMM": "1",
+    "MERLIN_HY4_GATE_FP32": "1",
+    "MERLIN_HY4_SELECT_TOPK_UNSORTED": "1",
+    "MERLIN_HY4_INDEXER_CAST_REUSE": "1",
+    "MERLIN_HY4_ENGRAM_QUERY_PACK": "1",
+    "MERLIN_HY4_MLA_OUTPUT_BUFFER": "1",
+    "MERLIN_HY4_PAIR_REDUCE": "1"
+   },
+   "p2p_on_env": {
+    "NCCL_P2P_LEVEL": "NVL",
+    "NCCL_PROTO": "Simple",
+    "VLLM_SKIP_P2P_CHECK": "1",
+    "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+   }
   }
  ]
 }

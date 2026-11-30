@@ -291,6 +291,11 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     if tp > 1 and mode == "off":
         env["NCCL_P2P_DISABLE"] = "1"
         env.pop("VLLM_SKIP_P2P_CHECK", None)
+    elif tp > 1 and mode == "on" and p.get("p2p_on_env"):
+        if env.get("MERLIN_NVLINK_PROFILES") != "1":
+            raise L.LaunchError(f"{p['id']} requires MERLIN_NVLINK_PROFILES=1", 2)
+        for var, val in p["p2p_on_env"].items():
+            env[var] = val
     # The row's env default (registry ROW_INK_SPEED) applies unless the caller exports the name; PCIE_IPC_AR=0 opts out.
     row_ipc_ar = L.R.row_env(p).get(PCIE_IPC_AR_ENV, "")
     raw_ipc_ar = (original.get(PCIE_IPC_AR_ENV) or "").strip() or row_ipc_ar
