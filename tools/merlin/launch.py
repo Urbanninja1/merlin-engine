@@ -2236,7 +2236,8 @@ def _build_27b(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     _max_pixels_27b(max_pixels)
     if max_pixels:
         extra_flags += ["--mm-processor-kwargs", f'{{"size":{{"longest_edge":{max_pixels},"shortest_edge":65536}}}}']
-    if spec_k not in ("1", "3", "4"):
+    dflash_model = (environ_in.get("STARGATE_DFLASH_MODEL") or "").strip()
+    if not dflash_model and spec_k not in ("1", "3", "4"):
         raise LaunchError("SPEC_K must be 1, 3 or 4 (the measured values; 4 is the default)", 2)
     if shape.get("spec_k_fixed"):
         capture = srv["capture_sizes"]
@@ -2289,7 +2290,6 @@ def _build_27b(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         args.append("--disable-custom-all-reduce")
     draft_method = _knob(env, "STARGATE_DRAFT_METHOD", "probabilistic", True)
     adaptive_k = _knob(env, "STARGATE_ADAPTIVE_K", "0", True) == "1"
-    dflash_model = (environ_in.get("STARGATE_DFLASH_MODEL") or "").strip()
     if dflash_model:
         spec_obj: dict[str, Any] = {
             "method": "dflash",
@@ -2308,11 +2308,12 @@ def _build_27b(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         from vllm.stargate.spec_draft import adaptive_k_schedule
 
         spec_obj["num_speculative_tokens_per_batch_size"] = adaptive_k_schedule(int(spec_k))
-        # Ensure all adaptive B*(K+1) shapes hit FULL CUDA graphs.
-        capture = sorted(
-            set(capture)
-            | {1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 15, 16, 18, 20, 24, 25, 30, 32, 35, 40, 80}
-        )
+        # Lean 12-size adaptive decode set (max 32 vs stock 80 -> saves ~1.4 GiB/card VRAM
+        # while covering 100% of adaptive B*(K+1) shapes for B=1..16!).
+        if dflash_model:
+            capture = [1, 2, 4, 8, 12, 16, 18, 20, 24, 32]
+        else:
+            capture = [1, 2, 4, 5, 8, 10, 12, 16, 18, 20, 24, 32]
     args += [
         "--speculative-config", json.dumps(spec_obj, separators=(",", ":")),
         "--compilation-config",

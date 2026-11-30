@@ -2107,63 +2107,83 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             prefill_has_initial_state = attn_metadata.prefill_has_initial_state
             assert prefill_state_indices is not None
             assert prefill_has_initial_state is not None
-            initial_state = ssm_state[prefill_state_indices]
-            initial_state[~prefill_has_initial_state, ...] = 0
             plan = attn_metadata.flashinfer_checkpoint_plan
-            if plan is None:
-                (
-                    core_attn_out_non_spec,
-                    last_recurrent_state,
-                ) = self.chunk_gated_delta_rule(
-                    q=query_non_spec,
-                    k=key_non_spec,
-                    v=value_non_spec,
-                    g=g_non_spec,
-                    beta=beta_non_spec,
-                    initial_state=initial_state,
-                    output_final_state=True,
-                    cu_seqlens=attn_metadata.prefill_query_start_loc,
-                    chunk_indices=attn_metadata.chunk_indices,
-                    chunk_offsets=attn_metadata.chunk_offsets,
-                    use_qk_l2norm_in_kernel=False,
-                    aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
-                )
+            from vllm.stargate.gdn_fastpath import maybe_run_gdn_short_prefill
+
+            short_out = maybe_run_gdn_short_prefill(
+                A_log=self.A_log,
+                a_prefill=a_prefill,
+                b_prefill=b_prefill,
+                dt_bias=self.dt_bias,
+                query_non_spec=query_non_spec,
+                key_non_spec=key_non_spec,
+                value_non_spec=value_non_spec,
+                ssm_state=ssm_state,
+                prefill_state_indices=prefill_state_indices,
+                prefill_has_initial_state=prefill_has_initial_state,
+                prefill_query_start_loc=attn_metadata.prefill_query_start_loc,
+                checkpoint_plan=plan,
+                recurrent_fn=fused_sigmoid_gating_delta_rule_update,
+            )
+            if short_out is not None:
+                core_attn_out_non_spec = short_out
             else:
-                # Only FlashInfer's prefill emits checkpoints.
-                (state_checkpoints,) = current_workspace_manager().get_simultaneous(
-                    self._checkpoint_buffer_spec
-                )
-                state_checkpoints = state_checkpoints[: plan.num_checkpoints]
-                (
-                    core_attn_out_non_spec,
-                    last_recurrent_state,
-                ) = fi_chunk_gated_delta_rule(
-                    q=query_non_spec,
-                    k=key_non_spec,
-                    v=value_non_spec,
-                    g=g_non_spec,
-                    beta=beta_non_spec,
-                    initial_state=initial_state,
-                    output_final_state=True,
-                    cu_seqlens=attn_metadata.prefill_query_start_loc,
-                    use_qk_l2norm_in_kernel=False,
-                    state_checkpoints=state_checkpoints,
-                    checkpoint_cu_starts=plan.cu_starts,
-                    checkpoint_every_n_tokens=plan.every_n_tokens,
-                )
-                assert attn_metadata.checkpoint is not None
-                assert non_spec_query_start_loc is not None
-                self._checkpoint_exporter.export(
-                    attn_metadata.checkpoint,
-                    raw_qkv=conv_input_non_spec,
-                    conv_state=conv_state,
-                    recurrent_checkpoint=state_checkpoints,
-                    recurrent_state=ssm_state,
-                    cu_seqlens=non_spec_query_start_loc,
-                    recurrent_rows=plan.rows,
-                )
-            # Init cache
-            ssm_state[prefill_state_indices] = last_recurrent_state.to(ssm_state.dtype)
+                initial_state = ssm_state[prefill_state_indices]
+                initial_state[~prefill_has_initial_state, ...] = 0
+                if plan is None:
+                    (
+                        core_attn_out_non_spec,
+                        last_recurrent_state,
+                    ) = self.chunk_gated_delta_rule(
+                        q=query_non_spec,
+                        k=key_non_spec,
+                        v=value_non_spec,
+                        g=g_non_spec,
+                        beta=beta_non_spec,
+                        initial_state=initial_state,
+                        output_final_state=True,
+                        cu_seqlens=attn_metadata.prefill_query_start_loc,
+                        chunk_indices=attn_metadata.chunk_indices,
+                        chunk_offsets=attn_metadata.chunk_offsets,
+                        use_qk_l2norm_in_kernel=False,
+                        aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
+                    )
+                else:
+                    # Only FlashInfer's prefill emits checkpoints.
+                    (state_checkpoints,) = current_workspace_manager().get_simultaneous(
+                        self._checkpoint_buffer_spec
+                    )
+                    state_checkpoints = state_checkpoints[: plan.num_checkpoints]
+                    (
+                        core_attn_out_non_spec,
+                        last_recurrent_state,
+                    ) = fi_chunk_gated_delta_rule(
+                        q=query_non_spec,
+                        k=key_non_spec,
+                        v=value_non_spec,
+                        g=g_non_spec,
+                        beta=beta_non_spec,
+                        initial_state=initial_state,
+                        output_final_state=True,
+                        cu_seqlens=attn_metadata.prefill_query_start_loc,
+                        use_qk_l2norm_in_kernel=False,
+                        state_checkpoints=state_checkpoints,
+                        checkpoint_cu_starts=plan.cu_starts,
+                        checkpoint_every_n_tokens=plan.every_n_tokens,
+                    )
+                    assert attn_metadata.checkpoint is not None
+                    assert non_spec_query_start_loc is not None
+                    self._checkpoint_exporter.export(
+                        attn_metadata.checkpoint,
+                        raw_qkv=conv_input_non_spec,
+                        conv_state=conv_state,
+                        recurrent_checkpoint=state_checkpoints,
+                        recurrent_state=ssm_state,
+                        cu_seqlens=non_spec_query_start_loc,
+                        recurrent_rows=plan.rows,
+                    )
+                # Init cache
+                ssm_state[prefill_state_indices] = last_recurrent_state.to(ssm_state.dtype)
 
             if split_non_spec:
                 # Stitch the peeled decode outputs in front of the prefill
