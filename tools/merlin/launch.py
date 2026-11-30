@@ -2287,8 +2287,34 @@ def _build_27b(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         args += ["--block-size", block]
     if shape.get("disable_custom_all_reduce"):
         args.append("--disable-custom-all-reduce")
+    draft_method = _knob(env, "STARGATE_DRAFT_METHOD", "probabilistic", True)
+    adaptive_k = _knob(env, "STARGATE_ADAPTIVE_K", "0", True) == "1"
+    dflash_model = (environ_in.get("STARGATE_DFLASH_MODEL") or "").strip()
+    if dflash_model:
+        spec_obj: dict[str, Any] = {
+            "method": "dflash",
+            "model": dflash_model,
+            "num_speculative_tokens": int(spec_k),
+        }
+    else:
+        spec_obj = {
+            "method": "mtp",
+            "num_speculative_tokens": int(spec_k),
+            "draft_sample_method": draft_method,
+        }
+        if draft_method == "greedy":
+            spec_obj["use_local_argmax_reduction"] = True
+    if adaptive_k:
+        from vllm.stargate.spec_draft import adaptive_k_schedule
+
+        spec_obj["num_speculative_tokens_per_batch_size"] = adaptive_k_schedule(int(spec_k))
+        # Ensure all adaptive B*(K+1) shapes hit FULL CUDA graphs.
+        capture = sorted(
+            set(capture)
+            | {1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 15, 16, 18, 20, 24, 25, 30, 32, 35, 40, 80}
+        )
     args += [
-        "--speculative-config", f'{{"method":"mtp","num_speculative_tokens":{spec_k},"draft_sample_method":"probabilistic"}}',
+        "--speculative-config", json.dumps(spec_obj, separators=(",", ":")),
         "--compilation-config",
         '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[' + ",".join(map(str, capture))
         + '],"inductor_compile_config":' + B27_INDUCTOR + "}",

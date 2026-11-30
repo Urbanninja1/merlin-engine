@@ -3899,6 +3899,11 @@ class Scheduler(SchedulerInterface):
 
             # Add newly generated spec token ids to the request.
             # Keep the first invalid draft.
+            from vllm.stargate.spec_draft import maybe_apply_suffix_draft
+
+            spec_token_ids = maybe_apply_suffix_draft(
+                self, request, spec_token_ids, self.num_spec_tokens
+            )
             request.spec_token_ids = self.structured_output_manager.trim_spec_tokens(
                 request, spec_token_ids
             )
@@ -3926,6 +3931,11 @@ class Scheduler(SchedulerInterface):
             # Trim drafts to scheduled number of spec tokens
             # (needed for chunked prefill case for example).
             del spec_token_ids[orig_num_spec_tokens:]
+            from vllm.stargate.spec_draft import maybe_apply_suffix_draft
+
+            spec_token_ids = maybe_apply_suffix_draft(
+                self, request, spec_token_ids, orig_num_spec_tokens
+            )
             # Drop the drafts after the
             # first grammar-invalid one; that one is kept so it is rejected.
             spec_token_ids = self.structured_output_manager.trim_spec_tokens(
