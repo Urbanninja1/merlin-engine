@@ -117,11 +117,29 @@ def nv4_ar_add_rmsnorm_op(
         )
         return out
 
-    # Long prefill (>256 tokens) or fallback path: stock TP all-reduce + GemmaRMSNorm.
+    # Long prefill (>NV4_MAX_TOKENS) or fallback path: stock TP all-reduce + single-kernel GemmaRMSNorm.
     from vllm.distributed.communication_op import tensor_model_parallel_all_reduce
-    from vllm import ir
 
     reduced = tensor_model_parallel_all_reduce(inp)
+    if (
+        _NV4_OPS is not None
+        and reduced.is_cuda
+        and reduced.dtype == torch.bfloat16
+        and residual.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and reduced.ndim == 2
+        and residual.ndim == 2
+        and residual.is_contiguous()
+        and h % 8 == 0
+    ):
+        out = torch.empty_like(reduced)
+        _NV4_OPS.fused_add_gemma_rmsnorm_bf16(
+            reduced.contiguous(), residual, weight.contiguous(), out, eps
+        )
+        return out
+
+    from vllm import ir
+
     w_eff = weight.float() + 1.0
     out, new_res = ir.ops.fused_add_rms_norm(reduced, residual, w_eff, eps)
     if new_res.data_ptr() != residual.data_ptr():

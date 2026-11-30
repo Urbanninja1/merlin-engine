@@ -304,6 +304,81 @@ __global__ void nv4_allreduce_bf16_kernel(
     }
 }
 
+__global__ void fused_add_gemma_rmsnorm_bf16_kernel(
+    const __nv_bfloat16* __restrict__ inp,       // [M, H]
+    __nv_bfloat16* __restrict__ residual,        // [M, H] in-place updated
+    const __nv_bfloat16* __restrict__ weight,    // [H] zero-centered GemmaRMSNorm
+    __nv_bfloat16* __restrict__ out,             // [M, H]
+    int H,
+    float eps
+) {
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int vec_len = H >> 3;
+
+    const int4* inp_vec = reinterpret_cast<const int4*>(inp + (int64_t)m * H);
+    int4* res_vec = reinterpret_cast<int4*>(residual + (int64_t)m * H);
+
+    float sq_sum = 0.0f;
+    for (int i = tid; i < vec_len; i += NV4_THREADS) {
+        int4 lv = inp_vec[i];
+        int4 rv = res_vec[i];
+        const __nv_bfloat162* lp = reinterpret_cast<const __nv_bfloat162*>(&lv);
+        __nv_bfloat162* rp = reinterpret_cast<__nv_bfloat162*>(&rv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 lf = __bfloat1622float2(lp[j]);
+            float2 rf = __bfloat1622float2(rp[j]);
+            float new_rx = lf.x + rf.x;
+            float new_ry = lf.y + rf.y;
+            sq_sum = fmaf(new_rx, new_rx, sq_sum);
+            sq_sum = fmaf(new_ry, new_ry, sq_sum);
+            rp[j] = __floats2bfloat162_rn(new_rx, new_ry);
+        }
+        res_vec[i] = rv;
+    }
+
+    sq_sum = warp_reduce_sum(sq_sum);
+    __shared__ float smem[NV4_THREADS / 32];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (lane == 0) smem[warp] = sq_sum;
+    __syncthreads();
+
+    __shared__ float s_inv_rms;
+    if (tid == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < (NV4_THREADS / 32); ++w) {
+            total += smem[w];
+        }
+        s_inv_rms = rsqrtf(total / static_cast<float>(H) + eps);
+    }
+    __syncthreads();
+
+    const float inv_rms = s_inv_rms;
+    const int4* w_vec = reinterpret_cast<const int4*>(weight);
+    int4* out_vec = reinterpret_cast<int4*>(out + (int64_t)m * H);
+    for (int i = tid; i < vec_len; i += NV4_THREADS) {
+        int4 rv = res_vec[i];
+        int4 wv = w_vec[i];
+        int4 ov;
+        const __nv_bfloat162* rp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 rf = __bfloat1622float2(rp[j]);
+            float2 wf = __bfloat1622float2(wp[j]);
+            op[j] = __floats2bfloat162_rn(
+                rf.x * inv_rms * (1.0f + wf.x),
+                rf.y * inv_rms * (1.0f + wf.y)
+            );
+        }
+        out_vec[i] = ov;
+    }
+}
+
 // ============================================================================
 // 4C: Fast sm_86 small-batch rank-aware skip-zero LoRA shrink + expand
 // ============================================================================
@@ -627,6 +702,33 @@ void lora_shrink_expand_bf16(
     );
 }
 
+void fused_add_gemma_rmsnorm_bf16(
+    torch::Tensor inp,
+    torch::Tensor residual,
+    torch::Tensor weight,
+    torch::Tensor out,
+    double eps
+) {
+    TORCH_CHECK(inp.is_cuda() && inp.dtype() == torch::kBFloat16);
+    TORCH_CHECK(residual.is_cuda() && residual.dtype() == torch::kBFloat16);
+    TORCH_CHECK(weight.is_cuda() && weight.dtype() == torch::kBFloat16);
+    TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kBFloat16);
+    const int M = static_cast<int>(inp.size(0));
+    const int H = static_cast<int>(inp.size(1));
+    TORCH_CHECK(H % 8 == 0);
+    if (M == 0) return;
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    fused_add_gemma_rmsnorm_bf16_kernel<<<M, NV4_THREADS, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(inp.data_ptr<at::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(residual.data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr<at::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+        H,
+        static_cast<float>(eps)
+    );
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("head4r_rescore_bf16", &head4r_rescore_bf16, "4A: UVA pinned-host BF16 top-K FP32 rescore");
     m.def("nv4_ipc_alloc", &nv4_ipc_alloc, "4B: Allocate local NV4 IPC ring buffers and export handles");
@@ -634,5 +736,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("nv4_is_ready", &nv4_is_ready, "4B: Whether NV4 IPC workspace is connected");
     m.def("nv4_ar_add_rmsnorm_qwen35", &nv4_ar_add_rmsnorm_qwen35, "4B: Deterministic FP32 NV4 AllReduce + ResidualAdd + GemmaRMSNorm");
     m.def("nv4_allreduce_bf16", &nv4_allreduce_bf16, "4B: Deterministic FP32 NV4 AllReduce");
+    m.def("fused_add_gemma_rmsnorm_bf16", &fused_add_gemma_rmsnorm_bf16, "4B: Single-kernel FP32 ResidualAdd + GemmaRMSNorm for M > NV4_MAX_TOKENS");
     m.def("lora_shrink_expand_bf16", &lora_shrink_expand_bf16, "4C: Small-batch rank-aware skip-zero LoRA shrink+expand");
 }
