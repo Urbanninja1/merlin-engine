@@ -10,6 +10,8 @@ from vllm.stargate.pinned_arena import (
     _ALIGN_BYTES,
     pack_lora_model_pinned_exact,
     packed_pinned_lora_enabled,
+    pin_tensor_uva_exact,
+    trim_glibc_heap,
 )
 
 
@@ -117,3 +119,29 @@ def test_pack_lora_model_disabled_by_env(monkeypatch: pytest.MonkeyPatch) -> Non
 
     assert pack_lora_model_pinned_exact(model, alloc_fn=fake_alloc) is False
     assert called is False
+
+
+def test_pin_tensor_uva_exact_uses_ops_and_preserves_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+    import vllm.stargate as stargate_pkg
+
+    alloc_sizes: list[int] = []
+    uva_seen: list[torch.Tensor] = []
+
+    fake_ops = types.SimpleNamespace(
+        alloc_pinned_exact=lambda n: (alloc_sizes.append(n) or torch.empty(n, dtype=torch.uint8)),
+        uva_view_of_pinned=lambda t: (uva_seen.append(t) or t),
+    )
+    monkeypatch.setattr(stargate_pkg, "_stargate_merlin_ops", fake_ops, raising=False)
+
+    src = torch.randn(17, 32, dtype=torch.bfloat16).T  # non-contiguous
+    pinned, uva = pin_tensor_uva_exact(src)
+    assert alloc_sizes == [17 * 32 * 2]
+    assert len(uva_seen) == 1
+    assert pinned.shape == (32, 17)
+    assert pinned.dtype == torch.bfloat16
+    assert torch.equal(pinned, src.contiguous())
+    assert uva is pinned
+    trim_glibc_heap()

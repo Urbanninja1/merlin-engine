@@ -7,6 +7,7 @@ via `cudaFreeHost` when the adapter is evicted.
 """
 from __future__ import annotations
 
+import ctypes
 from collections.abc import Callable
 from typing import Any
 
@@ -18,6 +19,66 @@ from vllm.stargate import env_flag
 logger = init_logger(__name__)
 
 _ALIGN_BYTES = 256
+_LIBC_MALLOC_TRIM: Any = None
+_LIBC_PROBED = False
+
+
+def trim_glibc_heap() -> None:
+    """Ask glibc to release unused top-of-heap/arena pages back to Linux."""
+    global _LIBC_MALLOC_TRIM, _LIBC_PROBED
+    if not _LIBC_PROBED:
+        _LIBC_PROBED = True
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            fn = libc.malloc_trim
+            fn.argtypes = [ctypes.c_size_t]
+            fn.restype = ctypes.c_int
+            _LIBC_MALLOC_TRIM = fn
+        except Exception:
+            _LIBC_MALLOC_TRIM = None
+    if _LIBC_MALLOC_TRIM is not None:
+        try:
+            _LIBC_MALLOC_TRIM(0)
+        except Exception:
+            pass
+
+
+def pin_tensor_uva_exact(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Copy a CPU or CUDA tensor into an exact-sized `cudaHostAllocMapped` buffer
+    and return `(pinned_cpu_tensor, uva_cuda_view)`.
+
+    Bypasses PyTorch CachingHostAllocator power-of-2 slab rounding (which turns a
+    1.184 GiB embedding or lm_head table into a 2.00 GiB slab) and avoids an
+    intermediate pageable CPU copy when `tensor` lives on CUDA.
+    Falls back cleanly to stock `.pin_memory()` when `_stargate_merlin_ops` is
+    not available.
+    """
+    src = tensor.detach()
+    if not src.is_contiguous():
+        src = src.contiguous()
+    try:
+        from vllm.stargate import _stargate_merlin_ops as ops
+
+        alloc_exact = getattr(ops, "alloc_pinned_exact", None)
+        uva_view = getattr(ops, "uva_view_of_pinned", None)
+    except Exception:
+        alloc_exact = None
+        uva_view = None
+
+    if alloc_exact is not None and uva_view is not None:
+        nbytes = src.numel() * src.element_size()
+        arena = alloc_exact(max(nbytes, 1))
+        if nbytes == 0:
+            pinned = arena[:0].view(src.dtype).view(src.shape)
+        else:
+            pinned = arena[:nbytes].view(src.dtype).view(src.shape)
+            pinned.copy_(src)
+        return pinned, uva_view(pinned)
+
+    from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+    cpu_data = src.to(device="cpu").pin_memory()
+    return cpu_data, get_accelerator_view_from_cpu_tensor(cpu_data)
 
 
 def packed_pinned_lora_enabled() -> bool:
@@ -114,10 +175,12 @@ def pack_lora_model_pinned_exact(
         setter(view)
 
     lora_model._stargate_pinned_arena = arena
+    del entries, plan
+    trim_glibc_heap()
     logger.debug(
         "stargate.pinned_arena: packed LoRA id=%s (%d tensors) into 1 exact pinned arena (%.2f MiB)",
         getattr(lora_model, "id", "?"),
-        len(plan),
+        len(lora_model.loras),
         offset / (1024 * 1024),
     )
     return True

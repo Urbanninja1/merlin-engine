@@ -67,7 +67,6 @@ class _Head4RState:
                 get_tensor_model_parallel_world_size,
             )
             from vllm.stargate import _stargate_merlin_ops as ops
-            from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
             self.ops = ops
             try:
@@ -99,20 +98,11 @@ class _Head4RState:
                     return False
                 shard_cpu = sl[:, self.h_start : self.h_end].to(torch.bfloat16).contiguous()
 
-            alloc_exact = getattr(ops, "alloc_pinned_exact", None)
-            uva_view = getattr(ops, "uva_view_of_pinned", None)
-            if alloc_exact is not None and uva_view is not None:
-                nbytes = shard_cpu.numel() * shard_cpu.element_size()
-                arena = alloc_exact(nbytes)
-                pinned = arena.view(torch.bfloat16).view(shard_cpu.shape)
-                pinned.copy_(shard_cpu)
-                del shard_cpu
-                self.weight_cpu_pinned = pinned
-                self.weight_uva = uva_view(pinned)
-            else:
-                self.weight_cpu_pinned = shard_cpu.pin_memory()
-                del shard_cpu
-                self.weight_uva = get_accelerator_view_from_cpu_tensor(self.weight_cpu_pinned)
+            from vllm.stargate.pinned_arena import pin_tensor_uva_exact, trim_glibc_heap
+
+            self.weight_cpu_pinned, self.weight_uva = pin_tensor_uva_exact(shard_cpu)
+            del shard_cpu
+            trim_glibc_heap()
             self.vocab_size = vocab_size
 
             raw_force = os.environ.get("STARGATE_HEAD4R_FORCE_TOKENS", "").strip()

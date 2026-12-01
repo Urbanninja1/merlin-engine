@@ -307,8 +307,9 @@ def _host_embed_tables(runner) -> None:
                     + _HOST_EMBED_PIN_HINT
                 )
             try:
-                cpu_data = p.detach().to(device="cpu").pin_memory()
-                uva = get_accelerator_view_from_cpu_tensor(cpu_data)
+                from vllm.stargate.pinned_arena import pin_tensor_uva_exact, trim_glibc_heap
+
+                cpu_data, uva = pin_tensor_uva_exact(p.detach())
             except RuntimeError as e:
                 raise RuntimeError(
                     f"Host embedding could not pin and map {label}/{name} "
@@ -319,6 +320,7 @@ def _host_embed_tables(runner) -> None:
             p.data = uva
             p._vllm_is_uva_offloaded = True
             target_mod.use_fused_embedding = False
+            trim_glibc_heap()
             total += nbytes
             n_tables += 1
             logger.info(
