@@ -185,7 +185,8 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
 
         from vllm.stargate.cold_stream import cold_stream_weight_device
 
-        _stream_dev, _stream_layer = cold_stream_weight_device(self.layer_name)
+        _layer_name = getattr(layer, "layer_name", None) or self.layer_name
+        _stream_dev, _stream_layer = cold_stream_weight_device(_layer_name)
         if _stream_layer is not None:
             layer._stargate_cold_stream_layer = _stream_layer
         _w_kw = {"device": _stream_dev} if _stream_dev is not None else {}
