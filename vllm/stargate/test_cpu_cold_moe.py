@@ -239,3 +239,40 @@ def test_zen3_flash_next_exact_shape_and_empty_cold() -> None:
         assert max_abs < 2e-2, f"max_abs={max_abs}"
     finally:
         layer.close()
+
+
+def test_stage3_partition_waterfilling() -> None:
+    """Verify Stage-3 roofline water-filling puts heavy hitters on GPU and light hitters on CPU."""
+    active = [(120, 10, 0), (80, 11, 1), (40, 12, 2), (10, 13, 3), (4, 14, 4), (2, 15, 5)]
+    gpu_only, cpu_empty = cpu_cold_moe._partition_cold_experts(
+        active, hybrid_cpu=False, max_cpu_pairs=1000, t_pcie_ms=0.28, t_cpu_pair_ms=0.011
+    )
+    assert gpu_only == active and cpu_empty == []
+
+    gpu_h, cpu_h = cpu_cold_moe._partition_cold_experts(
+        active, hybrid_cpu=True, max_cpu_pairs=1000, t_pcie_ms=0.28, t_cpu_pair_ms=0.011
+    )
+    assert len(gpu_h) + len(cpu_h) == len(active)
+    assert len(gpu_h) > 0 and len(cpu_h) > 0
+    # Heaviest hitters stay on GPU; lightest move to CPU
+    assert min(x[0] for x in gpu_h) >= max(x[0] for x in cpu_h)
+
+
+def test_stage3_gather_experts_to_pinned() -> None:
+    """Verify C++ gather_experts_to_pinned copies exact bytes from hugepage Zen-3 bank."""
+    torch.manual_seed(11)
+    E, K, N = 6, 512, 256
+    w13 = torch.randint(-2**31, 2**31 - 1, (E, 2 * N, K // 8), dtype=torch.int32)
+    w2 = torch.randint(-2**31, 2**31 - 1, (E, K, N // 8), dtype=torch.int32)
+    s13 = torch.ones((E, 2 * N, K // 128), dtype=torch.bfloat16)
+    s2 = torch.ones((E, K, N // 128), dtype=torch.bfloat16)
+    layer = cpu_cold_moe.create_layer(0, w13, w2, s13, s2)
+    try:
+        lids = [5, 1, 3]
+        dst13 = torch.empty((len(lids), (2 * N) // 8, K // 128, 32, 16), dtype=torch.uint8)
+        dst2 = torch.empty((len(lids), K // 8, N // 128, 32, 16), dtype=torch.uint8)
+        cpu_cold_moe._get_cpu_ops().gather_experts_to_pinned(layer.handle, lids, dst13, dst2)
+        assert torch.equal(dst13, layer.w13_zen3[lids])
+        assert torch.equal(dst2, layer.w2_zen3[lids])
+    finally:
+        layer.close()

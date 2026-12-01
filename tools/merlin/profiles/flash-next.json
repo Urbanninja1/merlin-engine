@@ -7377,7 +7377,7 @@
    "warm": 1,
    "capacity": {
     "estimate": false,
-    "basis": "Measured on Terra 2 x RTX 3090 24 GB (nvlink_pair, NV4 P2P, 300 W caps) with Merlin 3.0.2.3 on halt95/Qwen3.8-Flash-Next-W4A16-Merlin@cec53e9f: kv_cache_memory=2,250,000,000 B (2.10 GiB/card, 30,670,848 B/block = 29.25 MiB) yields 269,633 GPU L1 KV tokens (1.03 x 262,144) plus MERLIN_KV_HOST_TIER_GIB=12 (419 host blocks = ~6.0 x 262K). Steady VRAM 21,890 MiB/GPU (2.68 GiB free), peak 22,600 MiB/GPU during 8 MP vision and 254,821-tok needle.",
+    "basis": "Measured on Terra 2 x RTX 3090 24 GB (nvlink_pair, NV4 P2P, 300 W caps) with Merlin 3.0.2.3 on halt95/Qwen3.8-Flash-Next-W4A16-Merlin@cec53e9f: kv_cache_memory=2,250,000,000 B (2.10 GiB/card, 30,670,848 B/block = 29.25 MiB) yields 269,633 GPU L1 KV tokens (1.03 x 262,144) plus MERLIN_KV_HOST_TIER_GIB=12 (419 host blocks = ~6.0 x 262K). Stage 3 (4096-tok chunks, LPT=0, hybrid PCIe GPU Marlin + Zen-3 AVX2 prefill): steady VRAM 22,774 MiB/GPU (1.80 GiB free), peak 23,462 MiB/GPU (1.11 GiB free) during 8 MP vision and 254,821-tok needle.",
     "pin_gib": 2.1,
     "kv_blocks": 73,
     "pool_tokens": 269633,
@@ -7389,12 +7389,13 @@
    },
    "evidence": [
     "2026-11-30 Terra nvlink_pair (300 W caps, hot_frac=0.40, DRAFT_HEAD=int8, MERLIN_KV_HOST_TIER_GIB=12): Stage 1 UVA baseline C1 55.0 prose / 70.4 code tok/s, C4 113.9 agg, C8 160.1 agg, 19K cold prefill 529.1 tok/s (21,970 MiB/GPU).",
-    "2026-11-30 Terra nvlink_pair (300 W caps, Stage 2 STARGATE_CPU_COLD_EXPERTS=1 Zen-3 AVX2 + overlap + stargate-cpu-lease, 0/0 lease waits across 95,446 calls): C1 107.8 prose / 109.6 code tok/s, C4 264.3 agg (72.1/stream), C8 396.1 agg (57.4/stream), 19K cold prefill 557.2 tok/s, 256K needle 585.4 tok/s (254,821 tok -> ORION-7492-DELTA exact), 8 MP vision PASS (2896x2896, 8,130 tok, 15.4 s TTFT), tool calling + reasoning PASS, greedy code 566/566 & math 359/359 exact vs Stage 1 UVA, Host-RAM L2 KV restore PASS (144,704/144,829 tok restored, 250.94 s -> 0.568 s, 442.0x TTFT speedup)."
+    "2026-11-30 Terra nvlink_pair (300 W caps, Stage 2 STARGATE_CPU_COLD_EXPERTS=1 Zen-3 AVX2): C1 107.8 prose / 109.6 code tok/s, C4 264.3 agg, C8 396.1 agg, 19K cold prefill 557.2 tok/s, 256K needle 585.4 tok/s (435.3 s).",
+    "2026-11-30 Terra nvlink_pair (300 W caps, Stage 3 STARGATE_PREFILL_GPU_STREAM=1 + STARGATE_PREFILL_HYBRID_CPU=1 + 4096-tok chunks + LPT=0, 0/0 lease waits across 76,219 calls): C1 107.9 prose / 107.0 code tok/s, C4 258.9 agg (71.6/stream), C8 402.2 agg (58.3/stream), 19K cold prefill 2,027.2 tok/s (9.45 s), 145K cold prefill 2,038-2,057 tok/s (70.4-71.1 s), 256K needle 1,938.0 tok/s (131.5 s -> ORION-7492-DELTA exact), 8 MP vision PASS (2896x2896, 8,130 tok, 5.54 s TTFT), tool calling + reasoning PASS, greedy code 566/566 & math 359/359 exact vs Stage 1 UVA, Host-RAM L2 KV restore PASS (144,704/144,829 tok restored, 71.07 s -> 0.574 s, 123.9x TTFT speedup)."
    ],
    "notes": [
-    "Stargate 2 x RTX 3090 NVLink-pair profile (MERLIN_NVLINK_PROFILES=1): streams all 48 routed-expert layers through per-layer CPU load + repack (STARGATE_COLD_EXPERTS_STREAM_LOAD=1), keeping hot_frac=0.40 in VRAM and running cold experts via exact Zen-3 AVX2 W4A16 (STARGATE_CPU_COLD_EXPERTS=1, overlapped on a side CUDA stream with /dev/shm/stargate-cpu-lease arbitration)."
+    "Stargate 2 x RTX 3090 NVLink-pair profile (MERLIN_NVLINK_PROFILES=1): streams all 48 routed-expert layers through per-layer CPU load + repack (STARGATE_COLD_EXPERTS_STREAM_LOAD=1), keeping hot_frac=0.40 in VRAM; decode runs cold experts via exact Zen-3 AVX2 W4A16 overlapped inside CUDA graphs (STARGATE_CPU_COLD_EXPERTS=1, /dev/shm/stargate-cpu-lease), while eager prefill (4096-tok chunks, LPT=0) runs Stage-3 hybrid PCIe-streamed GPU Marlin (heavy-hit cold experts) overlapped with Zen-3 AVX2 (light-hit cold experts) with zero duplicate host RAM."
    ],
-   "acceptance": "PASS (2026-11-30): 269,633 GPU L1 KV tokens (1.03x 262K) + 24 GiB Host L2 (442.0x restore speedup), 8 MP vision, native 254,821-tok needle, tool calling + reasoning, greedy parity vs UVA, C1 107.8/109.6 tok/s, C4 264.3, C8 396.1.",
+   "acceptance": "PASS (2026-11-30 Stage 3): 269,633 GPU L1 KV tokens (1.03x 262K) + 24 GiB Host L2 (123.9x restore speedup, 144.7K tok in 0.57s), 8 MP vision (5.54 s TTFT), native 254,821-tok needle (131.5 s, 1,938 tok/s), tool calling + reasoning, greedy parity vs UVA, C1 107.9/107.0, C4 258.9, C8 402.2, cold 19K/145K prefill 2,027-2,057 tok/s.",
    "env": {
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "64",
     "VLLM_E2_QSA_LOGITS_GRANULE_MB": "64",
