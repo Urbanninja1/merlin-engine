@@ -86,20 +86,33 @@ class _Head4RState:
                 key = "lm_head.weight"
                 if key not in f.keys():
                     key = next(k for k in f.keys() if k.endswith("lm_head.weight"))
-                # Slice only this rank's hidden-dim shard so each rank pins half RAM & PCIe!
-                full = f.get_tensor(key)
-                if full.shape[0] != vocab_size or full.shape[1] != hidden_size:
+                # Slice only this rank's hidden-dim columns via safetensors get_slice
+                # so we never materialize the full 2.37 GiB weight tensor on CPU.
+                sl = f.get_slice(key)
+                shape = tuple(sl.get_shape())
+                if len(shape) != 2 or shape[0] != vocab_size or shape[1] != hidden_size:
                     logger.warning(
                         "head4r: shape mismatch %s vs expected (%d, %d); disabled",
-                        tuple(full.shape), vocab_size, hidden_size,
+                        shape, vocab_size, hidden_size,
                     )
                     self.disabled = True
                     return False
-                shard_cpu = full[:, self.h_start : self.h_end].to(torch.bfloat16).contiguous()
-                del full
+                shard_cpu = sl[:, self.h_start : self.h_end].to(torch.bfloat16).contiguous()
 
-            self.weight_cpu_pinned = shard_cpu.pin_memory()
-            self.weight_uva = get_accelerator_view_from_cpu_tensor(self.weight_cpu_pinned)
+            alloc_exact = getattr(ops, "alloc_pinned_exact", None)
+            uva_view = getattr(ops, "uva_view_of_pinned", None)
+            if alloc_exact is not None and uva_view is not None:
+                nbytes = shard_cpu.numel() * shard_cpu.element_size()
+                arena = alloc_exact(nbytes)
+                pinned = arena.view(torch.bfloat16).view(shard_cpu.shape)
+                pinned.copy_(shard_cpu)
+                del shard_cpu
+                self.weight_cpu_pinned = pinned
+                self.weight_uva = uva_view(pinned)
+            else:
+                self.weight_cpu_pinned = shard_cpu.pin_memory()
+                del shard_cpu
+                self.weight_uva = get_accelerator_view_from_cpu_tensor(self.weight_cpu_pinned)
             self.vocab_size = vocab_size
 
             raw_force = os.environ.get("STARGATE_HEAD4R_FORCE_TOKENS", "").strip()

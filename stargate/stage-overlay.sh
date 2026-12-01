@@ -85,6 +85,7 @@ import vllm.stargate._stargate_cpu_cold_moe as cpu_ops
 import vllm.stargate.abliteration
 import vllm.stargate.cold_stream
 import vllm.stargate.cpu_cold_moe
+import vllm.stargate.pinned_arena
 import vllm.models.inkling2
 import vllm.model_executor.models.ricursive
 import vllm.entrypoints.cli.main
@@ -107,6 +108,8 @@ for fn in (
     "cold_launch_host",
     "cold_join_and_scatter",
     "rank1_abliterate_bf16",
+    "alloc_pinned_exact",
+    "uva_view_of_pinned",
 ):
     assert hasattr(sg_ops, fn), f"missing CUDA op: {fn}"
 for fn in (

@@ -942,20 +942,23 @@ class LoRAModelManager:
 
         pin_memory = str(lora_device) == "cpu" and PIN_MEMORY
         if pin_memory:
-            for lora in lora_model.loras.values():
-                if isinstance(lora.lora_a, list):
-                    for index in range(len(lora.lora_a)):
-                        if lora.lora_a[index] is None:
-                            continue
-                        lora.lora_a[index] = lora.lora_a[index].pin_memory()
-                        lora.lora_b[index] = lora.lora_b[index].pin_memory()
-                else:
-                    lora.lora_a = lora.lora_a.pin_memory()
-                    lora.lora_b = lora.lora_b.pin_memory()
+            from vllm.stargate.pinned_arena import pack_lora_model_pinned_exact
 
-            if lora_model.modules_to_save:
-                for full_module in lora_model.modules_to_save.values():
-                    full_module.pin_memory()
+            if not pack_lora_model_pinned_exact(lora_model):
+                for lora in lora_model.loras.values():
+                    if isinstance(lora.lora_a, list):
+                        for index in range(len(lora.lora_a)):
+                            if lora.lora_a[index] is None:
+                                continue
+                            lora.lora_a[index] = lora.lora_a[index].pin_memory()
+                            lora.lora_b[index] = lora.lora_b[index].pin_memory()
+                    else:
+                        lora.lora_a = lora.lora_a.pin_memory()
+                        lora.lora_b = lora.lora_b.pin_memory()
+
+                if lora_model.modules_to_save:
+                    for full_module in lora_model.modules_to_save.values():
+                        full_module.pin_memory()
 
     def _stack_moe_lora_weights(
         self, lora_model: LoRAModel, module: FusedMoE3DWithLoRA, module_name: str

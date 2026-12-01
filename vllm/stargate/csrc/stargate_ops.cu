@@ -1843,6 +1843,44 @@ void rank1_abliterate_bf16(
     );
 }
 
+// ============================================================================
+// 8: Exact-sized pinned UVA host allocations (bypass PyTorch CachingHostAllocator
+//    power-of-2 slab rounding and slab retention for head4r & packed CPU LoRAs)
+// ============================================================================
+torch::Tensor alloc_pinned_exact(int64_t nbytes) {
+    TORCH_CHECK(nbytes >= 0, "nbytes must be non-negative");
+    auto opts = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU);
+    if (nbytes == 0) {
+        return torch::empty({0}, opts);
+    }
+    void* ptr = nullptr;
+    STARGATE_CUDA_CHECK(cudaHostAlloc(&ptr, static_cast<size_t>(nbytes), cudaHostAllocMapped));
+    auto deleter = [](void* p) {
+        if (p != nullptr) {
+            // Never throw during interpreter/CUDA teardown (cudaErrorCudartUnloading).
+            (void)cudaFreeHost(p);
+        }
+    };
+    return torch::from_blob(ptr, {nbytes}, deleter, opts);
+}
+
+torch::Tensor uva_view_of_pinned(torch::Tensor cpu_tensor) {
+    TORCH_CHECK(!cpu_tensor.is_cuda(), "uva_view_of_pinned requires a CPU pinned tensor");
+    TORCH_CHECK(cpu_tensor.numel() > 0, "uva_view_of_pinned requires a non-empty tensor");
+    void* dev_ptr = nullptr;
+    STARGATE_CUDA_CHECK(cudaHostGetDevicePointer(&dev_ptr, cpu_tensor.data_ptr(), 0));
+    int dev = 0;
+    STARGATE_CUDA_CHECK(cudaGetDevice(&dev));
+    auto opts = torch::TensorOptions().dtype(cpu_tensor.dtype()).device(torch::kCUDA, dev);
+    return torch::from_blob(
+        dev_ptr,
+        cpu_tensor.sizes(),
+        cpu_tensor.strides(),
+        [](void*) {},
+        opts
+    );
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("head4r_rescore_bf16", &head4r_rescore_bf16, "4A: UVA pinned-host BF16 top-K FP32 rescore");
     m.def("nv4_ipc_alloc", &nv4_ipc_alloc, "4B: Allocate local NV4 IPC ring buffers and export handles");
@@ -1869,4 +1907,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("zen3_to_kfirst_u4", &zen3_to_kfirst_u4, "6B: Convert Zen-3 INT4 bank layout directly to K-first int32 on GPU for Marlin repack");
     m.def("cold_count_experts", &cold_count_experts, "6B: Count routed token-pairs per global cold expert on GPU");
     m.def("rank1_abliterate_bf16", &rank1_abliterate_bf16, "7: Per-token deterministic FP32 rank-1 abliteration epilogue");
+    m.def("alloc_pinned_exact", &alloc_pinned_exact, "8: Exact-sized cudaHostAllocMapped byte buffer bypassing CachingHostAllocator");
+    m.def("uva_view_of_pinned", &uva_view_of_pinned, "8: CUDA UVA view of a cudaHostAllocMapped CPU tensor");
 }

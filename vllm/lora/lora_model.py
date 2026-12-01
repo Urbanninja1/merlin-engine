@@ -129,7 +129,12 @@ class LoRAModel:
         skip_prefixes: list[str] | None = None,
     ) -> "LoRAModel":
         """Create a LoRAModel from a dictionary of tensors."""
-        pin_memory = str(device) == "cpu" and PIN_MEMORY
+        # Defer CPU pin_memory until LoRAModelManager._create_merged_loras_inplace
+        # packs/merges layers, avoiding double-pinning unmerged tensors into
+        # PyTorch's CachingHostAllocator (which never returns pinned slabs to OS).
+        from vllm.stargate.pinned_arena import packed_pinned_lora_enabled
+
+        pin_memory = str(device) == "cpu" and PIN_MEMORY and not packed_pinned_lora_enabled()
 
         modules_to_save_names = peft_helper.modules_to_save or []
         full_parameters: dict[str, dict[str, torch.Tensor]] = {}
