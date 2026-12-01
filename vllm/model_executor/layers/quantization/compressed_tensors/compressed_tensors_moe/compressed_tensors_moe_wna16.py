@@ -60,6 +60,7 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
         layer_name: str | None = None,
     ):
         super().__init__(moe)
+        self.layer_name = layer_name
         self.weight_quant = weight_quant
         self.input_quant = input_quant
         # Extract properties from weight_quant
@@ -182,6 +183,13 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
             {"is_transposed": False, "quant_method": self.strategy}
         )
 
+        from vllm.stargate.cold_stream import cold_stream_weight_device
+
+        _stream_dev, _stream_layer = cold_stream_weight_device(self.layer_name)
+        if _stream_layer is not None:
+            layer._stargate_cold_stream_layer = _stream_layer
+        _w_kw = {"device": _stream_dev} if _stream_dev is not None else {}
+
         w13_weight = torch.nn.Parameter(
             torch.empty(
                 *self.get_weight_shape(
@@ -191,6 +199,7 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
                     intermediate_size_per_partition,
                 ),
                 dtype=torch.int32,
+                **_w_kw,
             ),
             requires_grad=False,
         )
@@ -206,6 +215,7 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
                     intermediate_size_per_partition,
                 ),
                 dtype=torch.int32,
+                **_w_kw,
             ),
             requires_grad=False,
         )

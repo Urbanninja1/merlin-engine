@@ -67,9 +67,10 @@ for rel in "${base_native_bins[@]}" "${base_extra_artifacts[@]}"; do
 done
 find "$tmp_dest/vllm" -type d -name '__pycache__' -exec rm -rf {} +
 
-# Build standalone sm_86 CUDA ops directly inside the staged overlay tree
+# Build standalone sm_86 CUDA + Zen-3 AVX2 CPU ops directly inside the staged overlay tree
 "$venv/bin/python" "$tmp_dest/vllm/stargate/build_ops.py"
 [[ -f "$tmp_dest/vllm/stargate/_stargate_merlin_ops.so" ]]
+[[ -f "$tmp_dest/vllm/stargate/_stargate_cpu_cold_moe.so" ]]
 
 # Pre-promotion import smoke test (run from / so cwd never shadows PYTHONPATH="$tmp_dest")
 (cd / && PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 PYTHONPATH="$tmp_dest" "$venv/bin/python" - "$tmp_dest" <<'PY'
@@ -80,6 +81,9 @@ import vllm._C_stable_libtorch
 import vllm._moe_C_stable_libtorch
 import vllm.vllm_flash_attn
 import vllm.stargate._stargate_merlin_ops as sg_ops
+import vllm.stargate._stargate_cpu_cold_moe as cpu_ops
+import vllm.stargate.cold_stream
+import vllm.stargate.cpu_cold_moe
 import vllm.models.inkling2
 import vllm.model_executor.models.ricursive
 import vllm.entrypoints.cli.main
@@ -97,8 +101,22 @@ for fn in (
     "fused_add_rmsnorm_bf16",
     "lora_shrink_expand_bf16",
     "gpu_suffix_override_i32",
+    "cold_staging_create",
+    "cold_pack_inputs",
+    "cold_launch_host",
+    "cold_join_and_scatter",
 ):
-    assert hasattr(sg_ops, fn), f"missing op: {fn}"
+    assert hasattr(sg_ops, fn), f"missing CUDA op: {fn}"
+for fn in (
+    "init_pool",
+    "pack_layer",
+    "destroy_layer",
+    "unpack_experts",
+    "exec_fn_ptr",
+    "forward_cpu_direct",
+    "pool_stats",
+):
+    assert hasattr(cpu_ops, fn), f"missing CPU op: {fn}"
 print(f"overlay import smoke-test OK: {vllm_file}")
 PY
 )
@@ -113,6 +131,7 @@ changed=$(git -C "$checkout" diff --name-only --diff-filter=AM "$base" "$commit"
         (cd -- "$tmp_dest" && sha256sum -- "$file")
     done <<< "$changed"
     (cd -- "$tmp_dest" && sha256sum -- "vllm/stargate/_stargate_merlin_ops.so")
+    (cd -- "$tmp_dest" && sha256sum -- "vllm/stargate/_stargate_cpu_cold_moe.so")
     for rel in "${base_native_bins[@]}"; do
         (cd -- "$tmp_dest" && sha256sum -- "vllm/$rel")
     done

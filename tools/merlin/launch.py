@@ -1686,6 +1686,10 @@ def _cold_experts_env(environ_in: dict, env: dict, notes: list, ckpt, repo: Path
     for k, v in probe.items():
         if v:
             env[k] = v
+    for k in R.ROW_COLD_EXPERTS_ADAPTIVE:
+        raw = (environ_in.get(k) or "").strip()
+        if raw:
+            env[k] = raw
     notes.append(f"{FN_COLD_EXPERTS[0]}: static cold-expert offload, layers {','.join(map(str, st.layers))}, "
                  f"hot_frac {st.hot_frac:g}, profile {path} ({_COLD_EXPERTS_STATUS.get(status, status)})")
 
@@ -1810,7 +1814,7 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         topo_on = False
 
     def platform_env(e: dict[str, str]) -> None:
-        e["CUDA_VISIBLE_DEVICES"] = e.get("CUDA_VISIBLE_DEVICES") or p["cuda_visible_devices"]
+        e["CUDA_VISIBLE_DEVICES"] = e.get("CUDA_VISIBLE_DEVICES") or e.get("GPUS") or p["cuda_visible_devices"]
         e["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         if p2p_mode:  # the mode's exports below decide the whole set
             _clear_comm_env(e)
@@ -4173,7 +4177,7 @@ def host_phase(plan: Plan) -> None:
         _toolchain(plan, full=True)
         _topology(plan)
         if plan.profile["match"].get("link") == "nvlink" and (comm := plan.profile.get("p2p_on_env")):
-            if not plan.topo.get("on") or not env.get("TOPO_DECISION_JSON"):
+            if plan.profile["match"].get("cards") == 4 and (not plan.topo.get("on") or not env.get("TOPO_DECISION_JSON")):
                 raise LaunchError(f"{plan.profile['id']} requires an AUTO_TOPO decision", 2)
             for variable, value in comm.items():
                 if value:

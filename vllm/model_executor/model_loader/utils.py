@@ -155,6 +155,10 @@ def process_weights_after_loading(
 
     maybe_retie_word_embeddings(model, model_config)
 
+    from vllm.stargate import cold_stream as _cold_stream
+
+    _cold_stream_state = _cold_stream.prepare_stream_state(model, model_config.model)
+
     for name, module in model.named_modules():
         quant_method = getattr(module, "quant_method", None)
         if isinstance(quant_method, QuantizeMethodBase):
@@ -166,6 +170,10 @@ def process_weights_after_loading(
                     f"layer {name or '<root>'}: {type(quant_method).__name__} "
                     "does not support pre-processed weights"
                 )
+            if _cold_stream.process_and_split_module(
+                _cold_stream_state, name, module, quant_method, target_device
+            ):
+                continue
             # When quant methods need to process weights after loading
             # (for repacking, quantizing, etc), they typically expect parameters
             # to be on the global target device. This scope is for the
@@ -225,6 +233,7 @@ def process_weights_after_loading(
     # Split the profile's MoE layers
     from vllm.merlin import cold_experts, expert_hot_counts
 
+    _cold_stream.finalize_stream_state(_cold_stream_state, target_device)
     cold_experts.attach(model, model_config.model)
     expert_hot_counts.attach(model)  # (opt-in, off)
 

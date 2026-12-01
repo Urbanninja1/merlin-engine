@@ -9,8 +9,11 @@
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+
+#include "cpu_cold_moe_abi.h"
 
 #define STARGATE_CUDA_CHECK(call)                                                      \
     do {                                                                               \
@@ -1289,6 +1292,354 @@ void gpu_suffix_override_i32(
     );
 }
 
+// ============================================================================
+// Section 6: Stage 2 CPU Cold-Expert Pack / HostFunc / Scatter CUDA Glue
+// ============================================================================
+
+struct ColdStaging {
+    stargate::cold::ColdHeader* h_header = nullptr;
+    stargate::cold::ColdHeader* d_header = nullptr;
+    stargate::cold::ColdPairMeta* h_meta = nullptr;
+    stargate::cold::ColdPairMeta* d_meta = nullptr;
+    uint16_t* h_cold_x = nullptr;
+    uint16_t* d_cold_x = nullptr;
+    uint16_t* h_cold_out = nullptr;
+    uint16_t* d_cold_out = nullptr;
+    int32_t* d_compact_to_tok = nullptr;
+    uint32_t* d_counts = nullptr;  // [2]: [0]=n_cold_pairs, [1]=n_cold_toks (GPU L2 fast check)
+    uint32_t max_tokens = 0;
+    uint32_t max_pairs = 0;
+    uint32_t K = 0;
+    cudaStream_t cold_stream = nullptr;
+    cudaEvent_t ev_pack = nullptr;
+    cudaEvent_t ev_cpu = nullptr;
+};
+
+static void CUDART_CB stargate_cold_host_trampoline(void* user_data) {
+    auto* ctx = static_cast<stargate::cold::ColdCallbackCtx*>(user_data);
+    if (ctx && ctx->exec_fn && ctx->layer_ptr) {
+        ctx->exec_fn(ctx->layer_ptr, &ctx->staging);
+    }
+}
+
+template <typename IndexT>
+__global__ void cold_pack_scan_kernel(
+    const IndexT* __restrict__ topk_ids,
+    const float* __restrict__ topk_weights,
+    const int32_t* __restrict__ cold_map,
+    stargate::cold::ColdHeader* __restrict__ d_header,
+    stargate::cold::ColdPairMeta* __restrict__ d_meta,
+    int32_t* __restrict__ d_compact_to_tok,
+    uint32_t* __restrict__ d_counts,
+    int M,
+    int topk,
+    int G,
+    int K,
+    uint32_t max_tokens,
+    uint32_t max_pairs,
+    uint32_t mul_in_gemm2,
+    uint32_t mul_on_input
+) {
+    __shared__ uint32_t s_cnt[256];
+    __shared__ uint32_t s_tok[256];
+    __shared__ uint32_t s_pair_base;
+    __shared__ uint32_t s_tok_base;
+
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        s_pair_base = 0;
+        s_tok_base = 0;
+    }
+    __syncthreads();
+
+    for (int t0 = 0; t0 < M; t0 += 256) {
+        const int t = t0 + tid;
+        uint32_t c = 0;
+        if (t < M) {
+            const IndexT* row_ids = topk_ids + static_cast<int64_t>(t) * topk;
+            for (int k = 0; k < topk; ++k) {
+                const int64_t g = static_cast<int64_t>(row_ids[k]);
+                if (g >= 0 && g < G && cold_map[g] >= 0) {
+                    c++;
+                }
+            }
+        }
+        s_cnt[tid] = c;
+        s_tok[tid] = (c > 0) ? 1u : 0u;
+        __syncthreads();
+
+        // Exclusive scan over 256 entries (single-warp/block sequential by tid 0 is ~300 cycles,
+        // wait: Hillis-Steele takes only 8 syncthreads and is fully parallel!).
+        uint32_t p_val = s_cnt[tid];
+        uint32_t t_val = s_tok[tid];
+        for (int offset = 1; offset < 256; offset <<= 1) {
+            uint32_t p_add = (tid >= offset) ? s_cnt[tid - offset] : 0u;
+            uint32_t t_add = (tid >= offset) ? s_tok[tid - offset] : 0u;
+            __syncthreads();
+            p_val += p_add;
+            t_val += t_add;
+            s_cnt[tid] = p_val;
+            s_tok[tid] = t_val;
+            __syncthreads();
+        }
+        const uint32_t pair_off = s_pair_base + (p_val - c);
+        const uint32_t tok_off = s_tok_base + (t_val - ((c > 0) ? 1u : 0u));
+
+        if (c > 0 && t < M && tok_off < max_tokens) {
+            d_compact_to_tok[tok_off] = t;
+            const IndexT* row_ids = topk_ids + static_cast<int64_t>(t) * topk;
+            const float* row_wts = topk_weights + static_cast<int64_t>(t) * topk;
+            uint32_t cur = pair_off;
+            for (int k = 0; k < topk; ++k) {
+                const int64_t g = static_cast<int64_t>(row_ids[k]);
+                if (g >= 0 && g < G) {
+                    const int32_t le = cold_map[g];
+                    if (le >= 0 && cur < max_pairs) {
+                        stargate::cold::ColdPairMeta m;
+                        m.tok_compact = static_cast<int32_t>(tok_off);
+                        m.out_row = t * topk + k;
+                        m.local_expert = le;
+                        m.weight = row_wts[k];
+                        d_meta[cur++] = m;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 255) {
+            s_pair_base += s_cnt[255];
+            s_tok_base += s_tok[255];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const uint32_t n_pairs = (s_pair_base <= max_pairs) ? s_pair_base : max_pairs;
+        const uint32_t n_toks = (s_tok_base <= max_tokens) ? s_tok_base : max_tokens;
+        d_counts[0] = n_pairs;
+        d_counts[1] = n_toks;
+        d_header->n_cold_pairs = n_pairs;
+        d_header->n_cold_toks = n_toks;
+        d_header->M = static_cast<uint32_t>(M);
+        d_header->topk = static_cast<uint32_t>(topk);
+        d_header->K = static_cast<uint32_t>(K);
+        d_header->mul_topk_weights_in_gemm2 = mul_in_gemm2;
+        d_header->apply_router_weight_on_input = mul_on_input;
+        __threadfence_system();
+    }
+}
+
+__global__ void cold_pack_copy_x_kernel(
+    const uint16_t* __restrict__ hidden_states,
+    uint16_t* __restrict__ d_cold_x,
+    const int32_t* __restrict__ d_compact_to_tok,
+    const uint32_t* __restrict__ d_counts,
+    int K
+) {
+    const uint32_t n_toks = d_counts[1];
+    if (n_toks == 0) return;
+    const int vec_n = K / 8;  // 8 BF16 = 16 bytes = int4
+    for (uint32_t c = blockIdx.x; c < n_toks; c += gridDim.x) {
+        const int t = d_compact_to_tok[c];
+        const int4* src = reinterpret_cast<const int4*>(hidden_states + static_cast<int64_t>(t) * K);
+        int4* dst = reinterpret_cast<int4*>(d_cold_x + static_cast<int64_t>(c) * K);
+        for (int i = threadIdx.x; i < vec_n; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+__global__ void cold_scatter_outputs_kernel(
+    const uint16_t* __restrict__ d_cold_out,
+    const stargate::cold::ColdPairMeta* __restrict__ d_meta,
+    uint16_t* __restrict__ rows,
+    const uint32_t* __restrict__ d_counts,
+    int K
+) {
+    const uint32_t n_pairs = d_counts[0];
+    if (n_pairs == 0) return;
+    const int vec_n = K / 8;
+    for (uint32_t p = blockIdx.x; p < n_pairs; p += gridDim.x) {
+        const int out_row = d_meta[p].out_row;
+        const int4* src = reinterpret_cast<const int4*>(d_cold_out + static_cast<int64_t>(p) * K);
+        int4* dst = reinterpret_cast<int4*>(rows + static_cast<int64_t>(out_row) * K);
+        for (int i = threadIdx.x; i < vec_n; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+int64_t cold_staging_create(int64_t max_tokens, int64_t max_pairs, int64_t K) {
+    TORCH_CHECK(max_tokens > 0 && max_pairs > 0 && K > 0 && K % 8 == 0,
+                "invalid cold staging dimensions");
+    auto* st = new ColdStaging();
+    st->max_tokens = static_cast<uint32_t>(max_tokens);
+    st->max_pairs = static_cast<uint32_t>(max_pairs);
+    st->K = static_cast<uint32_t>(K);
+
+    const unsigned flags = cudaHostAllocMapped;
+    STARGATE_CUDA_CHECK(cudaHostAlloc(&st->h_header, sizeof(stargate::cold::ColdHeader), flags));
+    STARGATE_CUDA_CHECK(cudaHostAlloc(&st->h_meta, static_cast<size_t>(max_pairs) * sizeof(stargate::cold::ColdPairMeta), flags));
+    STARGATE_CUDA_CHECK(cudaHostAlloc(&st->h_cold_x, static_cast<size_t>(max_tokens) * static_cast<size_t>(K) * sizeof(uint16_t), flags));
+    STARGATE_CUDA_CHECK(cudaHostAlloc(&st->h_cold_out, static_cast<size_t>(max_pairs) * static_cast<size_t>(K) * sizeof(uint16_t), flags));
+    std::memset(st->h_header, 0, sizeof(stargate::cold::ColdHeader));
+
+    STARGATE_CUDA_CHECK(cudaHostGetDevicePointer(&st->d_header, st->h_header, 0));
+    STARGATE_CUDA_CHECK(cudaHostGetDevicePointer(&st->d_meta, st->h_meta, 0));
+    STARGATE_CUDA_CHECK(cudaHostGetDevicePointer(&st->d_cold_x, st->h_cold_x, 0));
+    STARGATE_CUDA_CHECK(cudaHostGetDevicePointer(&st->d_cold_out, st->h_cold_out, 0));
+
+    STARGATE_CUDA_CHECK(cudaMalloc(&st->d_compact_to_tok, static_cast<size_t>(max_tokens) * sizeof(int32_t)));
+    STARGATE_CUDA_CHECK(cudaMalloc(&st->d_counts, 2 * sizeof(uint32_t)));
+    STARGATE_CUDA_CHECK(cudaMemset(st->d_counts, 0, 2 * sizeof(uint32_t)));
+
+    STARGATE_CUDA_CHECK(cudaStreamCreateWithFlags(&st->cold_stream, cudaStreamNonBlocking));
+    STARGATE_CUDA_CHECK(cudaEventCreateWithFlags(&st->ev_pack, cudaEventDisableTiming));
+    STARGATE_CUDA_CHECK(cudaEventCreateWithFlags(&st->ev_cpu, cudaEventDisableTiming));
+    return reinterpret_cast<int64_t>(st);
+}
+
+void cold_staging_destroy(int64_t handle) {
+    if (handle == 0) return;
+    auto* st = reinterpret_cast<ColdStaging*>(handle);
+    if (st->ev_pack) cudaEventDestroy(st->ev_pack);
+    if (st->ev_cpu) cudaEventDestroy(st->ev_cpu);
+    if (st->cold_stream) cudaStreamDestroy(st->cold_stream);
+    if (st->d_counts) cudaFree(st->d_counts);
+    if (st->d_compact_to_tok) cudaFree(st->d_compact_to_tok);
+    if (st->h_cold_out) cudaFreeHost(st->h_cold_out);
+    if (st->h_cold_x) cudaFreeHost(st->h_cold_x);
+    if (st->h_meta) cudaFreeHost(st->h_meta);
+    if (st->h_header) cudaFreeHost(st->h_header);
+    delete st;
+}
+
+int64_t cold_callback_ctx_create(int64_t layer_ptr, int64_t staging_handle, int64_t exec_fn_ptr) {
+    TORCH_CHECK(layer_ptr != 0 && staging_handle != 0 && exec_fn_ptr != 0,
+                "cold_callback_ctx_create: null pointer");
+    auto* st = reinterpret_cast<ColdStaging*>(staging_handle);
+    auto* ctx = new stargate::cold::ColdCallbackCtx();
+    ctx->layer_ptr = reinterpret_cast<void*>(layer_ptr);
+    ctx->staging.header = st->h_header;
+    ctx->staging.meta = st->h_meta;
+    ctx->staging.cold_x = st->h_cold_x;
+    ctx->staging.cold_out = st->h_cold_out;
+    ctx->staging.max_tokens = st->max_tokens;
+    ctx->staging.max_pairs = st->max_pairs;
+    ctx->staging.K = st->K;
+    ctx->exec_fn = reinterpret_cast<stargate::cold::ColdExecFn>(exec_fn_ptr);
+    return reinterpret_cast<int64_t>(ctx);
+}
+
+void cold_callback_ctx_destroy(int64_t handle) {
+    if (handle == 0) return;
+    delete reinterpret_cast<stargate::cold::ColdCallbackCtx*>(handle);
+}
+
+void cold_pack_inputs(
+    torch::Tensor hidden_states,
+    torch::Tensor topk_ids,
+    torch::Tensor topk_weights,
+    torch::Tensor cold_map,
+    int64_t staging_handle,
+    bool mul_topk_weights_in_gemm2,
+    bool apply_router_weight_on_input
+) {
+    auto* st = reinterpret_cast<ColdStaging*>(staging_handle);
+    TORCH_CHECK(st != nullptr, "null ColdStaging handle");
+    TORCH_CHECK(hidden_states.is_cuda() && hidden_states.dtype() == torch::kBFloat16 && hidden_states.is_contiguous());
+    TORCH_CHECK(topk_ids.is_cuda() && topk_ids.is_contiguous());
+    TORCH_CHECK(topk_weights.is_cuda() && topk_weights.dtype() == torch::kFloat32 && topk_weights.is_contiguous());
+    TORCH_CHECK(cold_map.is_cuda() && cold_map.dtype() == torch::kInt32 && cold_map.is_contiguous());
+
+    const int M = static_cast<int>(hidden_states.size(0));
+    const int K = static_cast<int>(hidden_states.size(1));
+    const int topk = static_cast<int>(topk_ids.size(1));
+    const int G = static_cast<int>(cold_map.numel());
+    TORCH_CHECK(static_cast<uint32_t>(K) == st->K, "cold_pack_inputs: K mismatch");
+    TORCH_CHECK(static_cast<uint32_t>(M) <= st->max_tokens && static_cast<uint32_t>(M * topk) <= st->max_pairs,
+                "cold_pack_inputs: batch exceeds ColdStaging capacity");
+    if (M == 0) return;
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    if (topk_ids.dtype() == torch::kInt64) {
+        cold_pack_scan_kernel<int64_t><<<1, 256, 0, stream>>>(
+            topk_ids.data_ptr<int64_t>(),
+            topk_weights.data_ptr<float>(),
+            cold_map.data_ptr<int32_t>(),
+            st->d_header,
+            st->d_meta,
+            st->d_compact_to_tok,
+            st->d_counts,
+            M, topk, G, K,
+            st->max_tokens, st->max_pairs,
+            mul_topk_weights_in_gemm2 ? 1u : 0u,
+            apply_router_weight_on_input ? 1u : 0u
+        );
+    } else {
+        TORCH_CHECK(topk_ids.dtype() == torch::kInt32, "topk_ids must be int32 or int64");
+        cold_pack_scan_kernel<int32_t><<<1, 256, 0, stream>>>(
+            topk_ids.data_ptr<int32_t>(),
+            topk_weights.data_ptr<float>(),
+            cold_map.data_ptr<int32_t>(),
+            st->d_header,
+            st->d_meta,
+            st->d_compact_to_tok,
+            st->d_counts,
+            M, topk, G, K,
+            st->max_tokens, st->max_pairs,
+            mul_topk_weights_in_gemm2 ? 1u : 0u,
+            apply_router_weight_on_input ? 1u : 0u
+        );
+    }
+    const int copy_blocks = (M < 128) ? M : 128;
+    cold_pack_copy_x_kernel<<<copy_blocks, 256, 0, stream>>>(
+        reinterpret_cast<const uint16_t*>(hidden_states.data_ptr<at::BFloat16>()),
+        st->d_cold_x,
+        st->d_compact_to_tok,
+        st->d_counts,
+        K
+    );
+}
+
+void cold_launch_host(int64_t cb_ctx_handle, int64_t staging_handle, bool overlap) {
+    auto* ctx = reinterpret_cast<stargate::cold::ColdCallbackCtx*>(cb_ctx_handle);
+    auto* st = reinterpret_cast<ColdStaging*>(staging_handle);
+    TORCH_CHECK(ctx != nullptr && st != nullptr, "cold_launch_host: null handle");
+    cudaStream_t main_stream = at::cuda::getCurrentCUDAStream();
+    if (overlap) {
+        STARGATE_CUDA_CHECK(cudaEventRecord(st->ev_pack, main_stream));
+        STARGATE_CUDA_CHECK(cudaStreamWaitEvent(st->cold_stream, st->ev_pack, 0));
+        STARGATE_CUDA_CHECK(cudaLaunchHostFunc(st->cold_stream, stargate_cold_host_trampoline, ctx));
+    } else {
+        STARGATE_CUDA_CHECK(cudaLaunchHostFunc(main_stream, stargate_cold_host_trampoline, ctx));
+    }
+}
+
+void cold_join_and_scatter(torch::Tensor rows, int64_t staging_handle, bool overlap) {
+    auto* st = reinterpret_cast<ColdStaging*>(staging_handle);
+    TORCH_CHECK(st != nullptr, "cold_join_and_scatter: null handle");
+    TORCH_CHECK(rows.is_cuda() && rows.dtype() == torch::kBFloat16 && rows.is_contiguous());
+    const int n_rows = static_cast<int>(rows.size(0));
+    const int K = static_cast<int>(rows.size(1));
+    TORCH_CHECK(static_cast<uint32_t>(K) == st->K, "cold_join_and_scatter: K mismatch");
+    if (n_rows == 0) return;
+
+    cudaStream_t main_stream = at::cuda::getCurrentCUDAStream();
+    if (overlap) {
+        STARGATE_CUDA_CHECK(cudaEventRecord(st->ev_cpu, st->cold_stream));
+        STARGATE_CUDA_CHECK(cudaStreamWaitEvent(main_stream, st->ev_cpu, 0));
+    }
+    const int blocks = (n_rows < 128) ? n_rows : 128;
+    cold_scatter_outputs_kernel<<<blocks, 256, 0, main_stream>>>(
+        st->d_cold_out,
+        st->d_meta,
+        reinterpret_cast<uint16_t*>(rows.data_ptr<at::BFloat16>()),
+        st->d_counts,
+        K
+    );
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("head4r_rescore_bf16", &head4r_rescore_bf16, "4A: UVA pinned-host BF16 top-K FP32 rescore");
     m.def("nv4_ipc_alloc", &nv4_ipc_alloc, "4B: Allocate local NV4 IPC ring buffers and export handles");
@@ -1305,4 +1656,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fused_add_rmsnorm_bf16", &fused_add_rmsnorm_bf16, "4B: Single-kernel FP32 ResidualAdd + standard RMSNorm for M > NV4_MAX_TOKENS");
     m.def("lora_shrink_expand_bf16", &lora_shrink_expand_bf16, "4C: Small-batch rank-aware skip-zero LoRA shrink+expand");
     m.def("gpu_suffix_override_i32", &gpu_suffix_override_i32, "5: Async-safe GPU suffix draft override on UVA all_token_ids");
+    m.def("cold_staging_create", &cold_staging_create, "6: Allocate pinned mapped staging + side stream for Stage-2 CPU cold experts");
+    m.def("cold_staging_destroy", &cold_staging_destroy, "6: Free Stage-2 ColdStaging");
+    m.def("cold_callback_ctx_create", &cold_callback_ctx_create, "6: Create per-layer ColdCallbackCtx for cudaLaunchHostFunc");
+    m.def("cold_callback_ctx_destroy", &cold_callback_ctx_destroy, "6: Free ColdCallbackCtx");
+    m.def("cold_pack_inputs", &cold_pack_inputs, "6: Pack cold token activations and routing metadata to pinned UVA staging");
+    m.def("cold_launch_host", &cold_launch_host, "6: Launch Stage-2 Zen-3 CPU cold-expert callback (overlapped or inline)");
+    m.def("cold_join_and_scatter", &cold_join_and_scatter, "6: Join cold_stream and scatter CPU cold outputs into shared rows buffer");
 }

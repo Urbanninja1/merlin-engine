@@ -107,6 +107,8 @@ class ColdSplit:
     row_local: torch.Tensor | None = None  # int64 [hot rows]
     # Swaps applied so far (device int64 [1])
     moved: torch.Tensor | None = None
+    # Stage 2 (STARGATE_CPU_COLD_EXPERTS=1): optional Zen-3 AVX2 CPU cold layer handle.
+    cpu_layer: object | None = None
 
     def _check(self, kw) -> None:
         if kw["w2"].data_ptr() != self.master_w2.data_ptr():
@@ -131,6 +133,8 @@ class ColdSplit:
                 count_decode(self, topk_ids)
             hot = (align(topk_ids, block_size, num_experts, self.hot_map, *args, **kwargs)
                    if self.hot_w1 is not None else None)
+            if self.cpu_layer is not None:
+                return _Split(hot, None), None, None
             cold = align(topk_ids, block_size, num_experts, self.cold_map, *args, **kwargs)
             return _Split(hot, cold), None, None
 
@@ -145,6 +149,10 @@ class ColdSplit:
             hs = kw["hidden_states"]
             n_rows, K = hs.size(0) * kw["num_topk"], hs.size(1)
             rows = _rows(n_rows, K, hs.dtype, hs.device, kw["num_topk"])
+            if self.cpu_layer is not None:
+                from vllm.stargate import cpu_cold_moe
+
+                return cpu_cold_moe.run_split(self, gemms, kw, split, rows)
             common = dict(kw)
             common["output"] = rows
             if split.hot is not None:
@@ -292,8 +300,15 @@ def swap_round(s: ColdSplit, swaps: int, margin: float) -> torch.Tensor | None:
     # flag is frozen at first use, so off costs one bool check per round.
     gather_copy = _gather_copy.adaptive_enabled()
     # bytes first (the candidate's master row into the victim's hot row) ...
-    for hot, master in ((s.hot_w1, s.master_w1), (s.hot_w2, s.master_w2),
-                        (s.hot_s1, s.scale1), (s.hot_s2, s.scale2)):
+    if s.cpu_layer is not None:
+        from vllm.stargate import cpu_cold_moe
+
+        cpu_cold_moe.adaptive_copy_hot_weights(s, cand_l, vic_r, swap)
+        scale_pairs = ((s.hot_s1, s.scale1), (s.hot_s2, s.scale2))
+    else:
+        scale_pairs = ((s.hot_w1, s.master_w1), (s.hot_w2, s.master_w2),
+                       (s.hot_s1, s.scale1), (s.hot_s2, s.scale2))
+    for hot, master in scale_pairs:
         if gather_copy and _gather_copy.try_adaptive_copy(hot, master, cand_l, vic_r, swap):
             continue
         shape = (k,) + (1,) * (hot.dim() - 1)
@@ -547,6 +562,7 @@ def attach(model: torch.nn.Module, checkpoint_dir: str | None = None, environ=No
     E = int(st.profile["num_experts"])
     wanted = set(st.layers)
     done: list[ColdSplit] = []
+    already_split = 0
     for name, mod in model.named_modules():
         own = dict(mod.named_parameters(recurse=False))
         if not all(k in own for k in WEIGHT_NAMES + SCALE_NAMES):
@@ -555,6 +571,7 @@ def attach(model: torch.nn.Module, checkpoint_dir: str | None = None, environ=No
         if layer is None or layer not in wanted:
             continue
         if getattr(own[WEIGHT_NAMES[0]], "_merlin_cold_split", False):
+            already_split += 1
             continue  # a second post-load pass over the same weights
         # Router-side names are not per-expert tensors
         extra = [k for k in own if k not in ROUTER_SIDE and any(m in k for m in EXTRA_MARKERS)]
@@ -586,6 +603,8 @@ def attach(model: torch.nn.Module, checkpoint_dir: str | None = None, environ=No
             st.path, ",".join(str(s.layer) for s in done), st.hot_frac,
             " ".join(f"L{s.layer}:{s.plan.n_hot}hot/{s.plan.n_cold}cold" for s in done), freed,
         )
+    elif already_split:
+        return already_split
     else:
         logger.info("cold experts: none of layers %s is built on this rank", list(st.layers))
     return len(done)

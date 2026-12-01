@@ -252,6 +252,14 @@ def _check_blocked(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
 # MERLIN_COLD_EXPERTS = a profile path relative to the repo, with the optional layer / hot-fraction overrides. A
 # caller's MERLIN_COLD_EXPERTS replaces the row's profile; blank or 0 turns the offload off.
 ROW_COLD_EXPERTS = ("MERLIN_COLD_EXPERTS", "MERLIN_COLD_EXPERTS_LAYERS", "MERLIN_COLD_EXPERTS_HOT_FRAC")
+ROW_COLD_EXPERTS_ADAPTIVE = (
+    "MERLIN_COLD_EXPERTS_ADAPTIVE",
+    "MERLIN_COLD_EXPERTS_ADAPTIVE_PERIOD",
+    "MERLIN_COLD_EXPERTS_ADAPTIVE_SWAPS",
+    "MERLIN_COLD_EXPERTS_ADAPTIVE_WINDOW",
+    "MERLIN_COLD_EXPERTS_ADAPTIVE_MARGIN",
+    "MERLIN_COLD_EXPERTS_ADAPTIVE_MMAX",
+)
 # The Hy4 speed flags a hy4flash row may default on
 # (3.0.2.2); each is a 0/1 engine knob, and a caller's export wins (NAME=0 = off)
 ROW_HY4_SPEED = (
@@ -325,8 +333,14 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
             errs.append(f"{pid}: env {k!r} must be an upper-case name with a non-empty string value")
         elif k in ROW_ENV_RESERVED:
             errs.append(f"{pid}: env may not set {k} (the layout / interconnect / launcher decides it, or it is instrumentation)")
-        elif k.startswith("MERLIN_") and k not in ROW_COLD_EXPERTS and not (hy4 and k in ROW_HY4_SPEED) and k not in ROW_INK_SPEED:
-            errs.append(f"{pid}: env may set only {', '.join(ROW_COLD_EXPERTS)} among the MERLIN_ knobs, not {k}")
+        elif (
+            k.startswith("MERLIN_")
+            and k not in ROW_COLD_EXPERTS
+            and k not in ROW_COLD_EXPERTS_ADAPTIVE
+            and not (hy4 and k in ROW_HY4_SPEED)
+            and k not in ROW_INK_SPEED
+        ):
+            errs.append(f"{pid}: env may set only {', '.join(ROW_COLD_EXPERTS + ROW_COLD_EXPERTS_ADAPTIVE)} among the MERLIN_ knobs, not {k}")
     prof = env.get(ROW_COLD_EXPERTS[0])
     if any(k in env for k in ROW_COLD_EXPERTS[1:]) and not prof:
         errs.append(f"{pid}: env {ROW_COLD_EXPERTS[1]} / {ROW_COLD_EXPERTS[2]} need {ROW_COLD_EXPERTS[0]}")
