@@ -203,14 +203,37 @@ static inline int scl_slot_active(const scl_region* r, const scl_slot* s, uint64
   return e >= now || now - e < r->idle_grace_ns;
 }
 
-static inline void scl_arbitrate(scl_region* r) {
+static inline int scl_pid_alive_cached(int slot_idx, int pid, uint64_t start_time, uint64_t now) {
+  static __thread int32_t c_pid[SCL_SLOTS];
+  static __thread uint64_t c_start[SCL_SLOTS];
+  static __thread uint64_t c_ns[SCL_SLOTS];
+  if (c_pid[slot_idx] == pid && c_start[slot_idx] == start_time && now >= c_ns[slot_idx] &&
+      (now - c_ns[slot_idx]) < 50000000ull) {
+    return 1;
+  }
+  const int alive = scl_pid_alive(pid, start_time);
+  if (alive) {
+    c_pid[slot_idx] = pid;
+    c_start[slot_idx] = start_time;
+    c_ns[slot_idx] = now;
+  } else {
+    c_pid[slot_idx] = 0;
+  }
+  return alive;
+}
+
+static inline void scl_arbitrate_ex(scl_region* r, int fast_liveness) {
   const uint64_t now = scl_now_ns();
   int act[SCL_SLOTS], na = 0;
   for (int i = 0; i < SCL_SLOTS; ++i) {
     scl_slot* s = &r->slot[i];
-    if (s->pid && !scl_pid_alive(s->pid, s->start_time)) { /* reclaim a dead holder */
-      memset(s, 0, sizeof *s);
-      continue;
+    if (s->pid) {
+      const int alive = fast_liveness ? scl_pid_alive_cached(i, s->pid, s->start_time, now)
+                                      : scl_pid_alive(s->pid, s->start_time);
+      if (!alive) { /* reclaim a dead holder */
+        memset(s, 0, sizeof *s);
+        continue;
+      }
     }
     if (s->pid && scl_slot_active(r, s, now)) act[na++] = i;
   }
@@ -277,6 +300,8 @@ static inline void scl_arbitrate(scl_region* r) {
   if (changed) __atomic_add_fetch(&r->epoch, 1, __ATOMIC_ACQ_REL);
 }
 
+static inline void scl_arbitrate(scl_region* r) { scl_arbitrate_ex(r, 0); }
+
 /* ------------------------------------------------------------------ engine API */
 static inline int scl_register(scl_region* r, const char* name) {
   scl_lock(r);
@@ -320,7 +345,7 @@ static inline scl_mask scl_begin_step_keep(scl_region* r, int slot, uint32_t dem
     s->demand = demand ? demand : (uint32_t)SCL_BW;
     s->want_per_ccd = want_per_ccd;
     s->in_step = 1;
-    scl_arbitrate(r);
+    scl_arbitrate_ex(r, 1);
     uint64_t other[2] = {0, 0};
     for (int i = 0; i < SCL_SLOTS; ++i)
       if (i != slot && r->slot[i].pid) { other[0] |= r->slot[i].held[0]; other[1] |= r->slot[i].held[1]; }
@@ -353,6 +378,16 @@ static inline scl_mask scl_begin_step(scl_region* r, int slot, uint32_t demand, 
 static inline void scl_end_step(scl_region* r, int slot) {
   scl_slot* s = &r->slot[slot];
   __atomic_store_n(&s->end_ns, scl_now_ns(), __ATOMIC_RELEASE);
+  __atomic_store_n(&s->in_step, 0u, __ATOMIC_RELEASE);
+}
+
+/* End a short layer step and immediately release held cores (keeps state=SCL_ACTIVE and fresh end_ns so
+ * scl_arbitrate preserves this rank's target share across layers without blocking peer TP ranks or tce
+ * while this rank waits on GPU/NVLink work). */
+static inline void scl_end_step_release(scl_region* r, int slot) {
+  scl_slot* s = &r->slot[slot];
+  __atomic_store_n(&s->end_ns, scl_now_ns(), __ATOMIC_RELEASE);
+  scl_mask_store(s->held, 0, 0);
   __atomic_store_n(&s->in_step, 0u, __ATOMIC_RELEASE);
 }
 

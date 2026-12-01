@@ -538,9 +538,11 @@ public:
     ~ColdWorkerPool() {
         if (!initialized_) return;
         stop_.store(true, std::memory_order_release);
-        gen32_.fetch_add(1, std::memory_order_seq_cst);
-        if (sleeping_.load(std::memory_order_seq_cst) > 0) {
-            sys_futex(&gen32_, FUTEX_WAKE_PRIVATE, INT32_MAX);
+        for (int w = 0; w < N_; ++w) {
+            w_wake_[w].seq.fetch_add(1, std::memory_order_seq_cst);
+            if (w_wake_[w].sleeping.load(std::memory_order_seq_cst)) {
+                sys_futex(&w_wake_[w].seq, FUTEX_WAKE_PRIVATE, 1);
+            }
         }
         for (auto& t : threads_) {
             if (t.joinable()) t.join();
@@ -687,9 +689,10 @@ public:
         scl_mask held{{0, 0}};
         bool lease_taken = false;
         if (lease_) {
-            // Decode / light cold load: BW class (4 cores/CCD); heavy prefill: BW | COMPUTE (all cores).
-            const uint32_t demand = (running > 64) ? (SCL_BW | SCL_COMPUTE) : SCL_BW;
-            const uint32_t want_per_ccd = (running > 64) ? 0u : 4u;
+            // Decode (<=128 cold pairs): BW class (4 cores/CCD); prefill (>128): BW | COMPUTE (all cores).
+            // Threshold 128 keeps C1/C4/C8 decode steady in SCL_BW without per-layer demand flips.
+            const uint32_t demand = (running > 128) ? (SCL_BW | SCL_COMPUTE) : SCL_BW;
+            const uint32_t want_per_ccd = (running > 128) ? 0u : 4u;
             held = scl_begin_step(lease_, lease_slot_, demand, want_per_ccd);
             lease_taken = true;
         }
@@ -757,11 +760,14 @@ public:
         seq_++;
         release_base_ = release_.v.load(std::memory_order_relaxed);
 
-        // Publish job to workers!
-        gen_.fetch_add(1, std::memory_order_release);
-        gen32_.fetch_add(1, std::memory_order_seq_cst);
-        if (sleeping_.load(std::memory_order_seq_cst) > 0) {
-            sys_futex(&gen32_, FUTEX_WAKE_PRIVATE, INT32_MAX);
+        // Publish job ONLY to active workers (inactive workers stay in futex and never preempt peer ranks).
+        for (int w = 0; w < N_; ++w) {
+            if (active_rank_[w] >= 0) {
+                w_wake_[w].seq.fetch_add(1, std::memory_order_seq_cst);
+                if (w_wake_[w].sleeping.load(std::memory_order_seq_cst)) {
+                    sys_futex(&w_wake_[w].seq, FUTEX_WAKE_PRIVATE, 1);
+                }
+            }
         }
 
         // Wait for completion (spin briefly, then futex).
@@ -779,7 +785,7 @@ public:
         }
 
         if (lease_taken) {
-            scl_end_step(lease_, lease_slot_);
+            scl_end_step_release(lease_, lease_slot_);
         }
 
         // Ensure CPU stores to pinned staging->cold_out are globally visible before returning.
@@ -855,29 +861,29 @@ private:
         }
     }
 
-    void idle_wait(uint64_t seen, bool deep) {
+    void idle_wait(int w, uint32_t seen) {
+        WorkerWake& wk = w_wake_[w];
         const uint64_t t0 = now_ns();
         for (;;) {
-            if (gen_.load(std::memory_order_acquire) != seen || stop_.load(std::memory_order_relaxed)) return;
+            if (wk.seq.load(std::memory_order_acquire) != seen || stop_.load(std::memory_order_relaxed)) return;
             const uint64_t dt = now_ns() - t0;
-            if (!deep && dt < 200000ull) {  // 200 us spin between consecutive layers
+            if (dt < 200000ull) {  // 200 us spin between consecutive layers
                 _mm_pause();
-            } else if (!deep && dt < 2000000ull) {  // 2 ms MONITORX/MWAITX
+            } else if (dt < 2000000ull) {  // 2 ms MONITORX/MWAITX
                 if (g_has_mwaitx) {
-                    monitorx(&gen_);
-                    if (gen_.load(std::memory_order_acquire) != seen) return;
+                    monitorx(&wk.seq);
+                    if (wk.seq.load(std::memory_order_acquire) != seen) return;
                     mwaitx(20000);
                 } else {
                     _mm_pause();
                 }
             } else {
-                sleeping_.fetch_add(1, std::memory_order_seq_cst);
-                const uint32_t v = gen32_.load(std::memory_order_seq_cst);
-                if (gen_.load(std::memory_order_seq_cst) == seen && !stop_.load(std::memory_order_seq_cst)) {
-                    sys_futex(&gen32_, FUTEX_WAIT_PRIVATE, v);
+                wk.sleeping.store(1, std::memory_order_seq_cst);
+                if (wk.seq.load(std::memory_order_seq_cst) == seen && !stop_.load(std::memory_order_seq_cst)) {
+                    sys_futex(&wk.seq, FUTEX_WAIT_PRIVATE, seen);
                 }
-                sleeping_.fetch_sub(1, std::memory_order_seq_cst);
-                if (gen_.load(std::memory_order_acquire) == seen) return;
+                wk.sleeping.store(0, std::memory_order_relaxed);
+                if (wk.seq.load(std::memory_order_acquire) != seen || stop_.load(std::memory_order_relaxed)) return;
             }
         }
     }
@@ -1055,21 +1061,17 @@ private:
     void worker_loop(int w) {
         pin_to_cpu(cpus_[w]);
         _mm_setcsr(0x1f80);  // Standard round-to-nearest, no FTZ/DAZ
-        uint64_t seen = 0;
-        bool deep = false;
+        uint32_t seen = 0;
         while (!stop_.load(std::memory_order_relaxed)) {
-            const uint64_t g = gen_.load(std::memory_order_acquire);
+            const uint32_t g = w_wake_[w].seq.load(std::memory_order_acquire);
             if (g == seen) {
-                idle_wait(seen, deep);
+                idle_wait(w, seen);
                 continue;
             }
             seen = g;
+            if (stop_.load(std::memory_order_relaxed)) break;
             const int my_rank = active_rank_[w];
-            if (my_rank < 0) {
-                deep = true;
-                continue;
-            }
-            deep = false;
+            if (my_rank < 0) continue;
             run_job_worker(w, my_rank);
             if (done_cnt_.fetch_add(1, std::memory_order_acq_rel) + 1 == n_active_) {
                 done_seq_.store(seq_, std::memory_order_seq_cst);
@@ -1079,6 +1081,11 @@ private:
             }
         }
     }
+
+    struct alignas(64) WorkerWake {
+        std::atomic<uint32_t> seq{0};
+        std::atomic<int> sleeping{0};
+    };
 
     std::mutex init_mu_;
     std::mutex exec_mu_;
@@ -1094,9 +1101,7 @@ private:
     int lease_slot_ = -1;
 
     std::atomic<bool> stop_{false};
-    alignas(64) std::atomic<uint64_t> gen_{0};
-    alignas(64) std::atomic<uint32_t> gen32_{0};
-    alignas(64) std::atomic<int> sleeping_{0};
+    WorkerWake w_wake_[kMaxWorkers];
     alignas(64) std::atomic<uint32_t> done_seq_{0};
     alignas(64) std::atomic<int> done_cnt_{0};
     alignas(64) std::atomic<int> caller_sleeping_{0};

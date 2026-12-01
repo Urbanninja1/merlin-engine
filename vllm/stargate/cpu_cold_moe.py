@@ -343,15 +343,17 @@ def adaptive_copy_hot_weights(
     Unpacks only the ``<= SWAPS`` (typically 0..4) active candidates back to
     N-first on CPU, uploads them to GPU, and Marlin-repacks them in place.
     """
-    swap_cpu = swap.detach().to("cpu").tolist()
-    active_pos = [i for i, flag in enumerate(swap_cpu) if flag]
+    # Single stacked D2H sync for both swap flags and candidate local IDs.
+    meta_cpu = torch.stack((swap.to(torch.int64), cand_l.to(torch.int64)), dim=0).detach().to("cpu")
+    swap_list = meta_cpu[0].tolist()
+    active_pos = [i for i, flag in enumerate(swap_list) if flag]
     if not active_pos:
         return
 
     from vllm.merlin import moe_repack_chunk
 
     dev = split.hot_w1.device
-    cand_active = cand_l.detach().to("cpu")[active_pos]
+    cand_active = meta_cpu[1][active_pos]
     vic_active = vic_r[active_pos]
 
     cpu_layer: CpuColdLayer = split.cpu_layer
