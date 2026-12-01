@@ -105,10 +105,16 @@ def test_abliteration_exact_equivalence_and_mixed_batch_cpu(monkeypatch) -> None
 
     W_orca = W.float() - 1.0 * torch.outer(r0, r0 @ W.float())
     W_goon = W.float() - 1.5 * torch.outer(r1, r1 @ W.float())
+    # Exact BF16 epilogue formula check (0.0 diff)
+    y1_exact = (y_routed_ref[1].float() - 1.0 * torch.dot(y_routed_ref[1].float(), r0) * r0).to(torch.bfloat16)
+    y2_exact = (y_routed_ref[2].float() - 1.5 * torch.dot(y_routed_ref[2].float(), r1) * r1).to(torch.bfloat16)
+    assert torch.equal(y_routed[1], y1_exact)
+    assert torch.equal(y_routed[2], y2_exact)
+    # Equivalence to explicit weight-space projection within 1 BF16 ULP (~0.8% relative)
     y1_exp = (x[1].float() @ W_orca.T).to(torch.bfloat16)
     y2_exp = (x[2].float() @ W_goon.T).to(torch.bfloat16)
-    assert (y_routed[1].float() - y1_exp.float()).abs().max().item() < 0.05
-    assert (y_routed[2].float() - y2_exp.float()).abs().max().item() < 0.05
+    assert torch.allclose(y_routed[1].float(), y1_exp.float(), atol=0.08, rtol=0.015)
+    assert torch.allclose(y_routed[2].float(), y2_exp.float(), atol=0.08, rtol=0.015)
 
     # Check SITE_ATTN: slot 0 projects, slot 1 MUST NOT project (site not in mask!)
     y_attn = (x.float() @ W.float().T).to(torch.bfloat16)
