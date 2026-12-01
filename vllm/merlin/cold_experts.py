@@ -77,10 +77,13 @@ class _Split:
     """moe_align_block_size results of the hot and cold halves, carried through
     the three alignment variables of fused_marlin_moe."""
 
-    __slots__ = ("hot", "cold")
+    __slots__ = ("hot", "cold", "align", "block_size", "num_experts", "align_args", "align_kwargs")
 
-    def __init__(self, hot, cold):
+    def __init__(self, hot, cold, align=None, block_size=0, num_experts=0, align_args=(), align_kwargs=None):
         self.hot, self.cold = hot, cold
+        self.align, self.block_size, self.num_experts = align, block_size, num_experts
+        self.align_args = align_args
+        self.align_kwargs = align_kwargs or {}
 
 
 @dataclass
@@ -134,7 +137,7 @@ class ColdSplit:
             hot = (align(topk_ids, block_size, num_experts, self.hot_map, *args, **kwargs)
                    if self.hot_w1 is not None else None)
             if self.cpu_layer is not None:
-                return _Split(hot, None), None, None
+                return _Split(hot, None, align, block_size, num_experts, args, kwargs), None, None
             cold = align(topk_ids, block_size, num_experts, self.cold_map, *args, **kwargs)
             return _Split(hot, cold), None, None
 

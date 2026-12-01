@@ -1409,6 +1409,40 @@ void py_reset_stats() {
     ColdWorkerPool::instance().reset_stats();
 }
 
+// Fast C++ gather of B selected experts from hugepage Zen-3 host bank into
+// contiguous pinned staging tensors (releases GIL; single-thread memcpy ~20-25 GB/s
+// so it runs on the host core without touching the 56 leased compute workers).
+void py_gather_experts_to_pinned(
+    int64_t handle,
+    const std::vector<int64_t>& local_ids,
+    torch::Tensor dst_w13_u8,
+    torch::Tensor dst_w2_u8
+) {
+    TORCH_CHECK(handle != 0, "null CpuColdLayer handle");
+    const auto* L = reinterpret_cast<const CpuColdLayer*>(handle);
+    TORCH_CHECK(dst_w13_u8.device().is_cpu() && dst_w13_u8.dtype() == torch::kUInt8 && dst_w13_u8.is_contiguous());
+    TORCH_CHECK(dst_w2_u8.device().is_cpu() && dst_w2_u8.dtype() == torch::kUInt8 && dst_w2_u8.is_contiguous());
+    const size_t B = local_ids.size();
+    TORCH_CHECK(dst_w13_u8.numel() >= int64_t(B * L->w13_expert_bytes), "dst_w13_u8 too small");
+    TORCH_CHECK(dst_w2_u8.numel() >= int64_t(B * L->w2_expert_bytes), "dst_w2_u8 too small");
+    uint8_t* dst13 = dst_w13_u8.data_ptr<uint8_t>();
+    uint8_t* dst2 = dst_w2_u8.data_ptr<uint8_t>();
+    const size_t b13 = L->w13_expert_bytes;
+    const size_t b2 = L->w2_expert_bytes;
+    const uint8_t* src13 = L->w13_ptr;
+    const uint8_t* src2 = L->w2_ptr;
+    const int E = L->E_local;
+    for (size_t i = 0; i < B; ++i) {
+        TORCH_CHECK(local_ids[i] >= 0 && local_ids[i] < E, "local_id out of range");
+    }
+    py::gil_scoped_release release;
+    for (size_t i = 0; i < B; ++i) {
+        const size_t e = size_t(local_ids[i]);
+        std::memcpy(dst13 + i * b13, src13 + e * b13, b13);
+        std::memcpy(dst2 + i * b2, src2 + e * b2, b2);
+    }
+}
+
 }  // namespace stargate::cold
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -1428,4 +1462,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Return live Zen-3 cold-expert pool counters");
     m.def("reset_stats", &stargate::cold::py_reset_stats,
           "Reset Zen-3 cold-expert pool counters");
+    m.def("gather_experts_to_pinned", &stargate::cold::py_gather_experts_to_pinned,
+          "Gather selected experts from hugepage Zen-3 bank into pinned host staging buffers");
 }

@@ -13,6 +13,14 @@ Env switches:
                                        with tce and peer ranks (default 1)
   * STARGATE_CPU_COLD_CORES=<spec>   : Optional explicit CPU core list (e.g. "8-63")
   * STARGATE_CPU_COLD_MAX_TOKENS=2048: Staging capacity in tokens (allocated pre-capture)
+  * STARGATE_PREFILL_GPU_STREAM=1    : Stage-3 hybrid prefill (stream heavy-hit cold
+                                       experts over PCIe into GPU Marlin, overlapped
+                                       with Zen-3 AVX2 on light-hit cold experts; eager
+                                       prefill only, never inside CUDA graphs)
+  * STARGATE_PREFILL_GPU_MIN_TOKENS=128 : Minimum batch size M to engage Stage-3 prefill
+  * STARGATE_PREFILL_HYBRID_CPU=1    : Water-fill lightest cold experts onto Zen-3 CPU
+                                       in parallel with PCIe GPU streaming (default 1)
+  * STARGATE_PREFILL_BATCH_EXPERTS=32: Experts per ping-pong PCIe mini-batch
 """
 
 from __future__ import annotations
@@ -32,7 +40,32 @@ _CPU_OPS: Any = None
 _CUDA_OPS: Any = None
 _POOL_INITIALIZED = False
 _STAGING_BY_KEY: dict[tuple[int, int], tuple[int, int, int]] = {}  # (dev_idx, K) -> (handle, max_tok, max_pairs)
+_PREFILL_STREAMERS: dict[tuple[int, int, int, int], "_PrefillStreamer"] = {}  # (dev_idx, K, N, G)
 _ATEXIT_REGISTERED = False
+
+
+def prefill_gpu_stream_enabled() -> bool:
+    return env_flag("STARGATE_PREFILL_GPU_STREAM", default=True)
+
+
+def _prefill_min_tokens() -> int:
+    return max(33, int(os.environ.get("STARGATE_PREFILL_GPU_MIN_TOKENS", "128")))
+
+
+def _prefill_hybrid_cpu_enabled() -> bool:
+    return env_flag("STARGATE_PREFILL_HYBRID_CPU", default=True)
+
+
+def _prefill_pcie_ms() -> float:
+    return float(os.environ.get("STARGATE_PREFILL_PCIE_MS", "0.28"))
+
+
+def _prefill_cpu_pair_ms() -> float:
+    return float(os.environ.get("STARGATE_PREFILL_CPU_PAIR_MS", "0.011"))
+
+
+def _prefill_batch_experts() -> int:
+    return max(8, int(os.environ.get("STARGATE_PREFILL_BATCH_EXPERTS", "32")))
 
 
 def _get_cpu_ops() -> Any:
@@ -270,6 +303,320 @@ def create_layer(
     )
 
 
+class _PrefillStreamer:
+    """Double-buffered ping-pong PCIe streamer for Stage-3 hybrid prefill.
+
+    Streams heavy-hit cold experts from the existing hugepage Zen-3 host bank
+    through a 2-slot pinned host ring (150 MiB) into 2 GPU raw slots (150 MiB),
+    converts Zen-3 -> K-first on GPU (`zen3_to_kfirst_u4`, ~0.16 ms @ 936 GB/s),
+    repacks to Marlin (`gptq_marlin_moe_repack`, ~0.25 ms), and executes
+    `_fused_marlin_moe` on RTX 3090 Tensor Cores while 5995WX Zen-3 AVX2
+    computes the lightest cold experts in parallel on `cold_stream`.
+
+    Only engaged on eager prefill (`M >= STARGATE_PREFILL_GPU_MIN_TOKENS`,
+    never during CUDA graph capture or decode). Zero duplicate host bank RAM.
+    """
+
+    def __init__(self, device: torch.device, K: int, N: int, G: int, batch_experts: int) -> None:
+        self.device = device
+        self.K = K
+        self.N = N
+        self.G = G
+        self.B = batch_experts
+        g1 = K // 128
+        g2 = N // 128
+        nb13 = (2 * N) // 8
+        nb2 = K // 8
+        self.h2d_stream = torch.cuda.Stream(device=device)
+        self.pin_w13 = [
+            torch.empty((batch_experts, nb13, g1, 32, 16), dtype=torch.uint8, pin_memory=True)
+            for _ in range(2)
+        ]
+        self.pin_w2 = [
+            torch.empty((batch_experts, nb2, g2, 32, 16), dtype=torch.uint8, pin_memory=True)
+            for _ in range(2)
+        ]
+        self.dev_w13 = [
+            torch.empty((batch_experts, nb13, g1, 32, 16), dtype=torch.uint8, device=device)
+            for _ in range(2)
+        ]
+        self.dev_w2 = [
+            torch.empty((batch_experts, nb2, g2, 32, 16), dtype=torch.uint8, device=device)
+            for _ in range(2)
+        ]
+        # Shared K-first int32 scratch: max(B * (K/8) * 2N, B * (N/8) * K) = B * (K/8) * 2N (50 MiB for B=32).
+        kfirst_elems = max(batch_experts * (K // 8) * (2 * N), batch_experts * (N // 8) * K)
+        self.kfirst_buf = torch.empty((kfirst_elems,), dtype=torch.int32, device=device)
+
+        self.counts_g = torch.empty((G,), dtype=torch.int32, device=device)
+        self.counts_pair_host = torch.empty((2, G), dtype=torch.int32, pin_memory=True)
+        self.ev_counts = torch.cuda.Event()
+
+        self.cpu_map_host = torch.empty((G,), dtype=torch.int32, pin_memory=True)
+        self.cpu_map_dev = torch.empty((G,), dtype=torch.int32, device=device)
+
+        self.batch_map_host = [torch.empty((G,), dtype=torch.int32, pin_memory=True) for _ in range(2)]
+        self.batch_map_dev = [torch.empty((G,), dtype=torch.int32, device=device) for _ in range(2)]
+        self.batch_lids_host = [torch.empty((batch_experts,), dtype=torch.int64, pin_memory=True) for _ in range(2)]
+        self.batch_lids_dev = [torch.empty((batch_experts,), dtype=torch.int64, device=device) for _ in range(2)]
+
+        self.h2d_done = [torch.cuda.Event(), torch.cuda.Event()]
+        self.consume_done = [torch.cuda.Event(), torch.cuda.Event()]
+        self.h2d_used = [False, False]
+        self.consume_used = [False, False]
+
+
+def _get_or_create_prefill_streamer(
+    device: torch.device, K: int, N: int, G: int
+) -> _PrefillStreamer:
+    dev_idx = int(device.index if device.index is not None else torch.cuda.current_device())
+    key = (dev_idx, K, N, G)
+    st = _PREFILL_STREAMERS.get(key)
+    if st is not None:
+        return st
+    B = _prefill_batch_experts()
+    with torch.cuda.device(device):
+        st = _PrefillStreamer(device, K, N, G, B)
+    _PREFILL_STREAMERS[key] = st
+    logger.info(
+        "cpu_cold_moe: allocated Stage-3 hybrid prefill streamer on cuda:%d "
+        "(B=%d, K=%d, N=%d, G=%d, hybrid_cpu=%s, min_tok=%d)",
+        dev_idx,
+        B,
+        K,
+        N,
+        G,
+        _prefill_hybrid_cpu_enabled(),
+        _prefill_min_tokens(),
+    )
+    return st
+
+
+def _partition_cold_experts(
+    active: list[tuple[int, int, int]],
+    hybrid_cpu: bool,
+    max_cpu_pairs: int,
+    t_pcie_ms: float,
+    t_cpu_pair_ms: float,
+) -> tuple[list[tuple[int, int, int]], list[tuple[int, int, int]]]:
+    """Roofline water-filling partition of active cold experts (sorted descending by count).
+
+    Returns ``(gpu_list, cpu_list)`` where heavy-hit experts stream to GPU Marlin
+    (constant PCIe cost per expert) and light-hit experts run in parallel on
+    5995WX Zen-3 AVX2 (linear FLOP cost in token-pair count).
+    """
+    if not active:
+        return [], []
+    if not hybrid_cpu or max_cpu_pairs <= 0:
+        return active, []
+    gpu_n = len(active)
+    cpu_pairs = 0
+    cpu_list: list[tuple[int, int, int]] = []
+    split_idx = len(active)
+    for idx in range(len(active) - 1, -1, -1):
+        c, g, le = active[idx]
+        if cpu_pairs + c > max_cpu_pairs:
+            break
+        t_cpu_new = (cpu_pairs + c) * t_cpu_pair_ms
+        t_gpu_new = (gpu_n - 1) * t_pcie_ms
+        if t_cpu_new <= t_gpu_new + t_pcie_ms * 0.5:
+            cpu_list.append((c, g, le))
+            cpu_pairs += c
+            gpu_n -= 1
+            split_idx = idx
+        else:
+            break
+    return active[:split_idx], cpu_list
+
+
+def _run_split_prefill_hybrid(
+    split: Any,
+    gemms: Any,
+    kw: dict[str, Any],
+    split_align: Any,
+    rows: torch.Tensor,
+) -> torch.Tensor:
+    """Stage-3 eager hybrid prefill: overlapped Hot GPU + Zen-3 CPU (light cold) + PCIe GPU Marlin (heavy cold)."""
+    import vllm._custom_ops as vllm_ops
+
+    hs: torch.Tensor = kw["hidden_states"]
+    topk_ids: torch.Tensor = kw["topk_ids"]
+    topk_weights: torch.Tensor = kw["topk_weights"]
+    mul_in_gemm2 = bool(kw.get("mul_topk_weights_in_gemm2", True))
+    mul_on_input = bool(kw.get("apply_router_weight_on_input", False))
+
+    cpu_layer: CpuColdLayer = split.cpu_layer
+    cuda_ops = _get_cuda_ops()
+    cpu_ops = _get_cpu_ops()
+    K = cpu_layer.K
+    N = cpu_layer.N
+    G = int(split.cold_map.numel())
+    M = int(hs.size(0))
+    topk = int(topk_ids.size(1))
+
+    streamer = _get_or_create_prefill_streamer(hs.device, K, N, G)
+    main_stream = torch.cuda.current_stream(hs.device)
+
+    # 1. Count active cold experts on GPU (~5 us) and pull [counts, cold_map] (4 KiB) to pinned host.
+    cuda_ops.cold_count_experts(topk_ids, split.cold_map, streamer.counts_g)
+    streamer.counts_pair_host[0].copy_(streamer.counts_g, non_blocking=True)
+    streamer.counts_pair_host[1].copy_(split.cold_map, non_blocking=True)
+    streamer.ev_counts.record(main_stream)
+    streamer.ev_counts.synchronize()
+
+    counts_list = streamer.counts_pair_host[0].tolist()
+    cmap_list = streamer.counts_pair_host[1].tolist()
+    active = [
+        (c, g, le)
+        for g, (c, le) in enumerate(zip(counts_list, cmap_list))
+        if c > 0 and le >= 0
+    ]
+    active.sort(key=lambda item: item[0], reverse=True)
+
+    # Check ColdStaging capacity for the CPU half.
+    cb_ctx, staging = cpu_layer.ensure_cuda_ctx(hs.device)
+    dev_idx = int(hs.device.index if hs.device.index is not None else torch.cuda.current_device())
+    _, st_max_tok, st_max_pairs = _STAGING_BY_KEY[(dev_idx, K)]
+    can_use_cpu = _prefill_hybrid_cpu_enabled() and (M <= st_max_tok) and (M * topk <= st_max_pairs)
+    gpu_list, cpu_list = _partition_cold_experts(
+        active,
+        hybrid_cpu=can_use_cpu,
+        max_cpu_pairs=st_max_pairs if can_use_cpu else 0,
+        t_pcie_ms=_prefill_pcie_ms(),
+        t_cpu_pair_ms=_prefill_cpu_pair_ms(),
+    )
+
+    # 2. Launch CPU Zen-3 AVX2 on cold_stream FIRST so all 56 cores overlap with Hot GPU + PCIe streaming.
+    has_cpu = len(cpu_list) > 0
+    if has_cpu:
+        streamer.cpu_map_host.fill_(-1)
+        for _, g, le in cpu_list:
+            streamer.cpu_map_host[g] = le
+        streamer.cpu_map_dev.copy_(streamer.cpu_map_host, non_blocking=True)
+        cuda_ops.cold_pack_inputs(
+            hs,
+            topk_ids,
+            topk_weights,
+            streamer.cpu_map_dev,
+            staging,
+            mul_in_gemm2,
+            mul_on_input,
+        )
+        cuda_ops.cold_launch_host(cb_ctx, staging, True)
+
+    # 3. Execute Hot GPU Marlin on main_stream into shared `rows`.
+    common = dict(kw)
+    common["output"] = rows
+    if split_align.hot is not None:
+        gemms(
+            **{
+                **common,
+                "w1": split.hot_w1,
+                "w2": split.hot_w2,
+                "w1_scale": split.hot_s1,
+                "w2_scale": split.hot_s2,
+                "expert_map": split.hot_map,
+                "sorted_token_ids": split_align.hot[0],
+                "expert_ids": split_align.hot[1],
+                "num_tokens_post_padded": split_align.hot[2],
+            }
+        )
+
+    # 4. Double-buffered ping-pong PCIe streaming of heavy-hit cold experts -> GPU Marlin.
+    if gpu_list:
+        B = streamer.B
+        batches = [gpu_list[i : i + B] for i in range(0, len(gpu_list), B)]
+        n_batches = len(batches)
+        h2d = streamer.h2d_stream
+
+        def enqueue_h2d(bi: int) -> None:
+            slot = bi & 1
+            batch = batches[bi]
+            cur_b = len(batch)
+            lids = [le for _, _, le in batch]
+            if streamer.h2d_used[slot]:
+                streamer.h2d_done[slot].synchronize()
+            cpu_ops.gather_experts_to_pinned(
+                cpu_layer.handle,
+                lids,
+                streamer.pin_w13[slot],
+                streamer.pin_w2[slot],
+            )
+            b_map_h = streamer.batch_map_host[slot]
+            b_map_h.fill_(-1)
+            for local_slot, (_, g, _) in enumerate(batch):
+                b_map_h[g] = local_slot
+            b_lids_h = streamer.batch_lids_host[slot]
+            for local_slot, le in enumerate(lids):
+                b_lids_h[local_slot] = le
+            with torch.cuda.stream(h2d):
+                if streamer.consume_used[slot]:
+                    h2d.wait_event(streamer.consume_done[slot])
+                streamer.dev_w13[slot][:cur_b].copy_(streamer.pin_w13[slot][:cur_b], non_blocking=True)
+                streamer.dev_w2[slot][:cur_b].copy_(streamer.pin_w2[slot][:cur_b], non_blocking=True)
+                streamer.batch_map_dev[slot].copy_(b_map_h, non_blocking=True)
+                streamer.batch_lids_dev[slot][:cur_b].copy_(b_lids_h[:cur_b], non_blocking=True)
+                streamer.h2d_done[slot].record(h2d)
+                streamer.h2d_used[slot] = True
+
+        # Prime ping-pong pipeline while Hot GPU Marlin executes on main_stream.
+        enqueue_h2d(0)
+        if n_batches > 1:
+            enqueue_h2d(1)
+
+        k_words_13 = K // 8
+        n_words_2 = N // 8
+        for bi in range(n_batches):
+            slot = bi & 1
+            cur_b = len(batches[bi])
+            main_stream.wait_event(streamer.h2d_done[slot])
+
+            kf13 = streamer.kfirst_buf[: cur_b * k_words_13 * (2 * N)].view(cur_b, k_words_13, 2 * N)
+            cuda_ops.zen3_to_kfirst_u4(streamer.dev_w13[slot][:cur_b], kf13)
+            w1_marlin = vllm_ops.gptq_marlin_moe_repack(kf13, K, 2 * N, 4, is_a_8bit=False)
+
+            kf2 = streamer.kfirst_buf[: cur_b * n_words_2 * K].view(cur_b, n_words_2, K)
+            cuda_ops.zen3_to_kfirst_u4(streamer.dev_w2[slot][:cur_b], kf2)
+            w2_marlin = vllm_ops.gptq_marlin_moe_repack(kf2, N, K, 4, is_a_8bit=False)
+
+            lids_dev = streamer.batch_lids_dev[slot][:cur_b]
+            s1_batch = split.scale1.index_select(0, lids_dev)
+            s2_batch = split.scale2.index_select(0, lids_dev)
+            b_map = streamer.batch_map_dev[slot]
+
+            b_align = split_align.align(
+                topk_ids,
+                split_align.block_size,
+                split_align.num_experts,
+                b_map,
+                *split_align.align_args,
+                **split_align.align_kwargs,
+            )
+            gemms(
+                **{
+                    **common,
+                    "w1": w1_marlin,
+                    "w2": w2_marlin,
+                    "w1_scale": s1_batch,
+                    "w2_scale": s2_batch,
+                    "expert_map": b_map,
+                    "sorted_token_ids": b_align[0],
+                    "expert_ids": b_align[1],
+                    "num_tokens_post_padded": b_align[2],
+                }
+            )
+            streamer.consume_done[slot].record(main_stream)
+            streamer.consume_used[slot] = True
+
+            if bi + 2 < n_batches:
+                enqueue_h2d(bi + 2)
+
+    # 5. Join overlapped Zen-3 CPU cold outputs and scatter into shared `rows`.
+    if has_cpu:
+        cuda_ops.cold_join_and_scatter(rows, staging, True)
+    return rows
+
+
 def run_split(
     split: Any,
     gemms: Any,
@@ -277,8 +624,17 @@ def run_split(
     split_align: Any,
     rows: torch.Tensor,
 ) -> torch.Tensor:
-    """Execute hot experts on GPU Marlin overlapped with cold experts on 5995WX AVX2."""
+    """Execute hot experts on GPU Marlin overlapped with cold experts on 5995WX AVX2
+    (decode / CUDA graphs) or Stage-3 hybrid PCIe GPU Marlin + Zen-3 AVX2 (eager prefill)."""
     hs: torch.Tensor = kw["hidden_states"]
+    if (
+        prefill_gpu_stream_enabled()
+        and hs.size(0) >= _prefill_min_tokens()
+        and split_align.align is not None
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return _run_split_prefill_hybrid(split, gemms, kw, split_align, rows)
+
     topk_ids: torch.Tensor = kw["topk_ids"]
     topk_weights: torch.Tensor = kw["topk_weights"]
     mul_in_gemm2 = bool(kw.get("mul_topk_weights_in_gemm2", True))

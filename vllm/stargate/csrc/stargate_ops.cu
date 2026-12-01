@@ -1640,6 +1640,114 @@ void cold_join_and_scatter(torch::Tensor rows, int64_t staging_handle, bool over
     );
 }
 
+// =========================================================================
+// Section 6B: Stage-3 Hybrid Prefill — GPU Zen-3 -> K-first INT4 unpack &
+//             per-expert cold routing counter (eager prefill only, zero dup RAM)
+// =========================================================================
+
+// Converts Zen-3 host bank layout [B, N_out/8, K_in/128, 32, 16] uint8 directly
+// into K-first packed [B, K_in/8, N_out] int32 for vllm._custom_ops.gptq_marlin_moe_repack.
+// Coalesced along N_out (8 consecutive threads read 8 consecutive bytes and write 8 int32s).
+__global__ void zen3_to_kfirst_u4_kernel(
+    const uint8_t* __restrict__ zen3,
+    int32_t* __restrict__ kfirst,
+    int B,
+    int K_words,  // K_in / 8 == G * 16
+    int N_out     // nb_total * 8
+) {
+    const int64_t total = static_cast<int64_t>(B) * K_words * N_out;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int n = static_cast<int>(idx % N_out);
+    const int64_t rem = idx / N_out;
+    const int kw = static_cast<int>(rem % K_words);
+    const int b = static_cast<int>(rem / K_words);
+
+    const int nb_total = N_out >> 3;
+    const int G = K_words >> 4;
+    const int nb = n >> 3;
+    const int r = n & 7;
+    const int g = kw >> 4;
+    const int qp = kw & 15;
+    const int q0 = qp << 1;
+
+    // zen3 offset: ((((b * nb_total + nb) * G + g) * 32 + q0) * 16)
+    const int64_t base = (((static_cast<int64_t>(b) * nb_total + nb) * G + g) * 32 + q0) * 16;
+    const uint32_t b0 = zen3[base + r];
+    const uint32_t b1 = zen3[base + 8 + r];
+    const uint32_t b2 = zen3[base + 16 + r];
+    const uint32_t b3 = zen3[base + 24 + r];
+    kfirst[idx] = static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+}
+
+void zen3_to_kfirst_u4(torch::Tensor zen3_u8, torch::Tensor kfirst_i32) {
+    TORCH_CHECK(zen3_u8.is_cuda() && zen3_u8.dtype() == torch::kUInt8 && zen3_u8.is_contiguous(),
+                "zen3_to_kfirst_u4: zen3_u8 must be contiguous CUDA uint8 [B, N/8, G, 32, 16]");
+    TORCH_CHECK(kfirst_i32.is_cuda() && kfirst_i32.dtype() == torch::kInt32 && kfirst_i32.is_contiguous(),
+                "zen3_to_kfirst_u4: kfirst_i32 must be contiguous CUDA int32 [B, K/8, N]");
+    TORCH_CHECK(zen3_u8.dim() == 5 && kfirst_i32.dim() == 3);
+    const int B = static_cast<int>(zen3_u8.size(0));
+    const int nb_total = static_cast<int>(zen3_u8.size(1));
+    const int G = static_cast<int>(zen3_u8.size(2));
+    TORCH_CHECK(zen3_u8.size(3) == 32 && zen3_u8.size(4) == 16);
+    const int K_words = G * 16;
+    const int N_out = nb_total * 8;
+    TORCH_CHECK(kfirst_i32.size(0) == B && kfirst_i32.size(1) == K_words && kfirst_i32.size(2) == N_out,
+                "zen3_to_kfirst_u4: output shape mismatch");
+    if (B == 0) return;
+
+    const int64_t total = static_cast<int64_t>(B) * K_words * N_out;
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    zen3_to_kfirst_u4_kernel<<<blocks, threads, 0, stream>>>(
+        zen3_u8.data_ptr<uint8_t>(),
+        kfirst_i32.data_ptr<int32_t>(),
+        B, K_words, N_out
+    );
+}
+
+template <typename IdT>
+__global__ void cold_count_experts_kernel(
+    const IdT* __restrict__ topk_ids,
+    const int32_t* __restrict__ cold_map,
+    int32_t* __restrict__ counts_g,
+    int total_pairs,
+    int G
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_pairs) return;
+    const int64_t g = static_cast<int64_t>(topk_ids[idx]);
+    if (g >= 0 && g < G && cold_map[g] >= 0) {
+        atomicAdd(&counts_g[g], 1);
+    }
+}
+
+void cold_count_experts(torch::Tensor topk_ids, torch::Tensor cold_map, torch::Tensor counts_g) {
+    TORCH_CHECK(topk_ids.is_cuda() && topk_ids.is_contiguous());
+    TORCH_CHECK(cold_map.is_cuda() && cold_map.dtype() == torch::kInt32 && cold_map.is_contiguous());
+    TORCH_CHECK(counts_g.is_cuda() && counts_g.dtype() == torch::kInt32 && counts_g.is_contiguous());
+    const int G = static_cast<int>(cold_map.numel());
+    TORCH_CHECK(counts_g.numel() == G);
+    const int total_pairs = static_cast<int>(topk_ids.numel());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    STARGATE_CUDA_CHECK(cudaMemsetAsync(counts_g.data_ptr<int32_t>(), 0, static_cast<size_t>(G) * sizeof(int32_t), stream));
+    if (total_pairs == 0) return;
+    constexpr int threads = 256;
+    const int blocks = (total_pairs + threads - 1) / threads;
+    if (topk_ids.dtype() == torch::kInt64) {
+        cold_count_experts_kernel<int64_t><<<blocks, threads, 0, stream>>>(
+            topk_ids.data_ptr<int64_t>(), cold_map.data_ptr<int32_t>(), counts_g.data_ptr<int32_t>(), total_pairs, G
+        );
+    } else {
+        TORCH_CHECK(topk_ids.dtype() == torch::kInt32, "topk_ids must be int32 or int64");
+        cold_count_experts_kernel<int32_t><<<blocks, threads, 0, stream>>>(
+            topk_ids.data_ptr<int32_t>(), cold_map.data_ptr<int32_t>(), counts_g.data_ptr<int32_t>(), total_pairs, G
+        );
+    }
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("head4r_rescore_bf16", &head4r_rescore_bf16, "4A: UVA pinned-host BF16 top-K FP32 rescore");
     m.def("nv4_ipc_alloc", &nv4_ipc_alloc, "4B: Allocate local NV4 IPC ring buffers and export handles");
@@ -1663,4 +1771,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("cold_pack_inputs", &cold_pack_inputs, "6: Pack cold token activations and routing metadata to pinned UVA staging");
     m.def("cold_launch_host", &cold_launch_host, "6: Launch Stage-2 Zen-3 CPU cold-expert callback (overlapped or inline)");
     m.def("cold_join_and_scatter", &cold_join_and_scatter, "6: Join cold_stream and scatter CPU cold outputs into shared rows buffer");
+    m.def("zen3_to_kfirst_u4", &zen3_to_kfirst_u4, "6B: Convert Zen-3 INT4 bank layout directly to K-first int32 on GPU for Marlin repack");
+    m.def("cold_count_experts", &cold_count_experts, "6B: Count routed token-pairs per global cold expert on GPU");
 }

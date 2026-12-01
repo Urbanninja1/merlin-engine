@@ -7341,7 +7341,7 @@
    },
    "serve": {
     "max_num_seqs": 8,
-    "max_num_batched_tokens": 1024,
+    "max_num_batched_tokens": 4096,
     "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 2250000000,
     "capture_sizes": [
@@ -7411,7 +7411,9 @@
     "MERLIN_COLD_EXPERTS_ADAPTIVE_MARGIN": "4",
     "STARGATE_COLD_EXPERTS_STREAM_LOAD": "1",
     "STARGATE_CPU_COLD_EXPERTS": "1",
-    "STARGATE_CPU_COLD_OVERLAP": "1"
+    "STARGATE_CPU_COLD_OVERLAP": "1",
+    "STARGATE_PREFILL_GPU_STREAM": "1",
+    "STARGATE_PREFILL_HYBRID_CPU": "1"
    },
    "p2p_on_env": {
     "NCCL_P2P_LEVEL": "NVL",
