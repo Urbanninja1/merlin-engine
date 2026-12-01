@@ -375,6 +375,83 @@ static inline scl_mask scl_begin_step(scl_region* r, int slot, uint32_t demand, 
   return scl_begin_step_keep(r, slot, demand, want_per_ccd, NULL);
 }
 
+/* Variant for multi-rank peer processes sharing /dev/shm/stargate-cpu-lease: when this rank is the sole
+ * active slot (e.g. peer rank was in GPU attention/NVLink > idle_grace_ns during prefill), clamp `held`
+ * to this slot's peer-ordered slice of each CCD so the peer rank never serializes on arrival. */
+static inline scl_mask scl_begin_step_peer_aware(scl_region* r, int slot, uint32_t demand, uint32_t want_per_ccd,
+                                                 const char* peer_prefix) {
+  scl_mask out;
+  int waited = 0;
+  const size_t pfx_len = peer_prefix ? strlen(peer_prefix) : 0;
+  for (;;) {
+    scl_lock(r);
+    scl_slot* s = &r->slot[slot];
+    s->state = SCL_ACTIVE;
+    s->demand = demand ? demand : (uint32_t)SCL_BW;
+    s->want_per_ccd = want_per_ccd;
+    s->in_step = 1;
+    scl_arbitrate_ex(r, 1);
+    uint64_t other[2] = {0, 0};
+    int n_other_active = 0;
+    int n_peers = 0, my_peer_idx = 0;
+    for (int i = 0; i < SCL_SLOTS; ++i) {
+      if (!r->slot[i].pid) continue;
+      if (pfx_len && strncmp(r->slot[i].name, peer_prefix, pfx_len) == 0) {
+        if (i < slot) ++my_peer_idx;
+        ++n_peers;
+      }
+      if (i != slot) {
+        other[0] |= r->slot[i].held[0];
+        other[1] |= r->slot[i].held[1];
+        if (r->slot[i].target[0] | r->slot[i].target[1]) ++n_other_active;
+      }
+    }
+    out.w[0] = s->target[0] & ~other[0];
+    out.w[1] = s->target[1] & ~other[1];
+    if (n_other_active == 0 && n_peers > 1) {
+      uint64_t clamp[2] = {0, 0};
+      for (int ccd = 0; ccd < SCL_NPHYS / SCL_CCD; ++ccd) {
+        int phys[SCL_CCD], np = 0;
+        for (int c = ccd * SCL_CCD; c < (ccd + 1) * SCL_CCD; ++c)
+          if (scl_mask_has(r->shared, c)) phys[np++] = c;
+        if (!np) continue;
+        int pos = 0;
+        for (int j = 0; j < n_peers; ++j) {
+          int cnt = SCL_CCD / n_peers + (j < (SCL_CCD % n_peers) ? 1 : 0);
+          int n = cnt * np / SCL_CCD;
+          if (n < 1 && pos < np) n = 1;
+          for (int t = 0; t < n && pos < np; ++t, ++pos) {
+            if (j == my_peer_idx) {
+              const int c = phys[pos];
+              scl_mask_set(clamp, c);
+              if (scl_mask_has(r->shared, c + SCL_NPHYS)) scl_mask_set(clamp, c + SCL_NPHYS);
+            }
+          }
+        }
+      }
+      const uint64_t c0 = out.w[0] & clamp[0];
+      const uint64_t c1 = out.w[1] & clamp[1];
+      if (c0 | c1) {
+        out.w[0] = c0;
+        out.w[1] = c1;
+      }
+    }
+    if (out.w[0] | out.w[1]) {
+      scl_mask_store(s->held, out.w[0], out.w[1]);
+      s->steps++;
+      if (waited) s->waits++;
+      scl_unlock(r);
+      return out;
+    }
+    scl_mask_store(s->held, 0, 0);
+    s->in_step = 0;
+    s->end_ns = scl_now_ns();
+    scl_unlock(r);
+    waited = 1;
+    sched_yield();
+  }
+}
+
 static inline void scl_end_step(scl_region* r, int slot) {
   scl_slot* s = &r->slot[slot];
   __atomic_store_n(&s->end_ns, scl_now_ns(), __ATOMIC_RELEASE);

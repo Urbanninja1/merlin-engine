@@ -693,7 +693,7 @@ public:
             // Threshold 128 keeps C1/C4/C8 decode steady in SCL_BW without per-layer demand flips.
             const uint32_t demand = (running > 128) ? (SCL_BW | SCL_COMPUTE) : SCL_BW;
             const uint32_t want_per_ccd = (running > 128) ? 0u : 4u;
-            held = scl_begin_step(lease_, lease_slot_, demand, want_per_ccd);
+            held = scl_begin_step_peer_aware(lease_, lease_slot_, demand, want_per_ccd, "merlin-");
             lease_taken = true;
         }
 
