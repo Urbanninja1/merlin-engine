@@ -158,6 +158,10 @@ class WorkerLoRAManager:
             # Validate classification-head weights.
             self._adapter_manager._validate_classification_head_lora(lora)
 
+            from vllm.stargate.abliteration import load_abliteration_sidecar
+
+            lora._stargate_abliteration = load_abliteration_sidecar(lora_path)
+
         except FileNotFoundError as e:
             # FileNotFoundError should be raised if both
             # - No adapter found to download from huggingface (or in

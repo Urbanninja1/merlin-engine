@@ -240,9 +240,13 @@ def record_set_lora(layer: Any, slot: int, lora_a: Any) -> None:
     if meta is None:
         return
     if isinstance(lora_a, torch.Tensor):
-        ranks = [int(lora_a.shape[0])] * meta.num_slices
+        r = int(lora_a.shape[0]) if bool(lora_a.any().item()) else 0
+        ranks = [r] * meta.num_slices
     elif isinstance(lora_a, (list, tuple)):
-        ranks = [int(t.shape[0]) if isinstance(t, torch.Tensor) else 0 for t in lora_a]
+        ranks = [
+            int(t.shape[0]) if (isinstance(t, torch.Tensor) and bool(t.any().item())) else 0
+            for t in lora_a
+        ]
     else:
         ranks = [meta.max_rank] * meta.num_slices
     meta.set_slot_ranks(slot, ranks)

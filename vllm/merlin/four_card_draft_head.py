@@ -49,8 +49,11 @@ def check_config(vllm_config) -> tuple[int, ...]:
     reasons = []
     if pc.tensor_parallel_size != 2:
         reasons.append("tensor parallel 2")
-    if getattr(vllm_config, "lora_config", None) is not None:
-        reasons.append("no LoRA head adapters")
+    lora_cfg = getattr(vllm_config, "lora_config", None)
+    if lora_cfg is not None:
+        tm = getattr(lora_cfg, "target_modules", None)
+        if tm is None or "lm_head" in tm:
+            reasons.append("no LoRA head adapters")
     # No reduced-draft-vocab path exists in this tree (it is never a lever),
     # so the draft head always sees the full vocabulary.
     if pc.pipeline_parallel_size != 2:

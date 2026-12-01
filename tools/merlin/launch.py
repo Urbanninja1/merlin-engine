@@ -2033,6 +2033,32 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         args.append("--disable-custom-all-reduce")
     if spec is not None:
         args += ["--speculative-config", spec]
+    lora_flags: list[str] = []
+    if _knob(env, "STARGATE_ENABLE_LORA", "0", True) == "1":
+        max_loras = _int_knob(env, "STARGATE_MAX_LORAS", True, "2", 2)
+        max_cpu_loras = _int_knob(env, "STARGATE_MAX_CPU_LORAS", True, "4", 2)
+        max_lora_rank = _int_knob(env, "STARGATE_MAX_LORA_RANK", True, "32", 2)
+        env["VLLM_LORA_ENABLE_DUAL_STREAM"] = _knob(env, "VLLM_LORA_ENABLE_DUAL_STREAM", "0", True)
+        env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = _knob(env, "VLLM_ALLOW_RUNTIME_LORA_UPDATING", "1", True)
+        lora_flags += [
+            "--enable-lora",
+            "--max-loras", max_loras,
+            "--max-cpu-loras", max_cpu_loras,
+            "--max-lora-rank", max_lora_rank,
+        ]
+        target_modules = _knob(
+            env,
+            "STARGATE_LORA_TARGET_MODULES",
+            "q_proj k_proj v_proj o_proj in_proj_qkv in_proj_z out_proj gate_proj up_proj down_proj",
+            True,
+        ).strip()
+        if target_modules and target_modules.lower() != "all":
+            lora_flags += ["--lora-target-modules", *target_modules.split()]
+        lora_modules = (environ_in.get("STARGATE_LORA_MODULES") or "").strip()
+        if lora_modules:
+            lora_flags += ["--lora-modules", *lora_modules.split()]
+    cg_spec_lora = _knob(env, "STARGATE_CUDAGRAPH_SPECIALIZE_LORA", "1", True) != "0"
+    cg_spec_lora_frag = "" if cg_spec_lora else ',"cudagraph_specialize_lora":false'
     args += [
         "--max-model-len", maxlen, "--max-num-seqs", seqs,
         "--max-num-batched-tokens", budget,
@@ -2041,8 +2067,10 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         "--limit-mm-per-prompt", '{"image":42,"video":0}', "--mm-processor-cache-gb", "0",
         "--mm-processor-kwargs", f'{{"size":{{"longest_edge":{img_cap_px},"shortest_edge":65536}}}}',
         "--compilation-config",
-        '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[' + ",".join(map(str, capture)) + "]}",
+        '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[' + ",".join(map(str, capture))
+        + "]" + cg_spec_lora_frag + "}",
         "--enable-prefix-caching", "--mamba-cache-mode", "align", "--enable-prompt-tokens-details",
+        *lora_flags,
     ]
     if lpt is not None:
         args += ["--long-prefill-token-threshold", lpt]

@@ -409,12 +409,18 @@ class LoRAModelManager:
             )
         self._active_adapters[lora_id] = None
         self.lora_index_to_id[index] = lora_model.id
+        from vllm.stargate.abliteration import set_abliteration_slot
+
+        set_abliteration_slot(index, getattr(lora_model, "_stargate_abliteration", None))
         return True
 
     def _deactivate_adapter(self, lora_id: int):
         try:
             index = self.lora_index_to_id.index(lora_id)
             self.lora_index_to_id[index] = None
+            from vllm.stargate.abliteration import reset_abliteration_slot
+
+            reset_abliteration_slot(index)
         except ValueError:
             pass
 

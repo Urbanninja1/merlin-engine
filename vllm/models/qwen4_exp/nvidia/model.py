@@ -483,6 +483,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
         else:
             raise ValueError("Invalid layer_type")
+        from vllm.stargate.abliteration import SITE_ATTN, maybe_apply_abliteration
+
+        maybe_apply_abliteration(attn_out, SITE_ATTN)
 
         mlp_hc = self.mlp_hyper_connection
         if self.use_hc_sequence_parallel:
@@ -716,6 +719,9 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 if input_ids is None:
                     raise ValueError("input_ids or inputs_embeds is required")
                 hidden_states = self.embed_input_ids(input_ids)
+                from vllm.stargate.abliteration import SITE_EMBED, maybe_apply_abliteration
+
+                maybe_apply_abliteration(hidden_states, SITE_EMBED)
             if self.use_hc_sequence_parallel:
                 if (
                     self.use_sequence_parallel
@@ -1367,6 +1373,9 @@ class Qwen4ExpForConditionalGeneration(
             self.language_model.embed_input_ids,
             is_multimodal=is_multimodal,
         )
+        from vllm.stargate.abliteration import SITE_EMBED, maybe_apply_abliteration
+
+        maybe_apply_abliteration(inputs_embeds, SITE_EMBED)
         if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
             return inputs_embeds
         if self.language_model_only:

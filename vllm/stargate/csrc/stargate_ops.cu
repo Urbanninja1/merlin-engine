@@ -1748,6 +1748,101 @@ void cold_count_experts(torch::Tensor topk_ids, torch::Tensor cold_map, torch::T
     }
 }
 
+// ============================================================================
+// 7: rank1_abliterate_bf16 - Per-token deterministic FP32 rank-1 projection
+//    y[m] <- y[m] - s[slot] * dot(y[m], r[slot]) * r[slot]
+// ============================================================================
+constexpr int ABL_THREADS = 256;  // 8 warps
+
+__global__ void rank1_abliterate_bf16_kernel(
+    __nv_bfloat16* __restrict__ y,                     // [M, H] (stride0 = row_stride, stride1 = 1)
+    const int64_t* __restrict__ token_lora_indices,    // [>= M] (-1 = base)
+    const float* __restrict__ slot_dirs,               // [max_loras, H] unit vectors
+    const float* __restrict__ slot_strengths,          // [max_loras]
+    const int32_t* __restrict__ slot_site_masks,       // [max_loras]
+    int64_t row_stride,
+    int H,
+    int max_loras,
+    int32_t site_bit
+) {
+    const int m = blockIdx.x;
+    const int64_t slot = token_lora_indices[m];
+    if (slot < 0 || slot >= max_loras) return;
+    const int32_t mask = slot_site_masks[slot];
+    if ((mask & site_bit) == 0) return;
+    const float s = slot_strengths[slot];
+    if (s == 0.0f) return;
+
+    const int tid = threadIdx.x;
+    __nv_bfloat16* y_row = y + static_cast<int64_t>(m) * row_stride;
+    const float* r_row = slot_dirs + slot * static_cast<int64_t>(H);
+
+    float acc = 0.0f;
+    for (int i = tid; i < H; i += ABL_THREADS) {
+        acc = fmaf(__bfloat162float(y_row[i]), r_row[i], acc);
+    }
+    acc = warp_reduce_sum(acc);
+
+    __shared__ float smem[ABL_THREADS / 32];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (lane == 0) smem[warp] = acc;
+    __syncthreads();
+
+    __shared__ float s_coeff;
+    if (tid == 0) {
+        // Fixed binary-tree reduction for deterministic FP32 summation.
+        const float sum01 = smem[0] + smem[1];
+        const float sum23 = smem[2] + smem[3];
+        const float sum45 = smem[4] + smem[5];
+        const float sum67 = smem[6] + smem[7];
+        const float dot = (sum01 + sum23) + (sum45 + sum67);
+        s_coeff = s * dot;
+    }
+    __syncthreads();
+
+    const float coeff = s_coeff;
+    for (int i = tid; i < H; i += ABL_THREADS) {
+        const float v = __bfloat162float(y_row[i]);
+        y_row[i] = __float2bfloat16_rn(fmaf(-coeff, r_row[i], v));
+    }
+}
+
+void rank1_abliterate_bf16(
+    torch::Tensor y,
+    torch::Tensor token_lora_indices,
+    torch::Tensor slot_dirs,
+    torch::Tensor slot_strengths,
+    torch::Tensor slot_site_masks,
+    int64_t site_bit
+) {
+    TORCH_CHECK(y.is_cuda() && y.dtype() == torch::kBFloat16 && y.dim() == 2);
+    TORCH_CHECK(y.stride(1) == 1, "y must have inner stride 1");
+    TORCH_CHECK(token_lora_indices.is_cuda() && token_lora_indices.dtype() == torch::kInt64);
+    TORCH_CHECK(slot_dirs.is_cuda() && slot_dirs.dtype() == torch::kFloat32 && slot_dirs.is_contiguous());
+    TORCH_CHECK(slot_strengths.is_cuda() && slot_strengths.dtype() == torch::kFloat32 && slot_strengths.is_contiguous());
+    TORCH_CHECK(slot_site_masks.is_cuda() && slot_site_masks.dtype() == torch::kInt32 && slot_site_masks.is_contiguous());
+    const int M = static_cast<int>(y.size(0));
+    if (M <= 0) return;
+    const int H = static_cast<int>(y.size(1));
+    const int max_loras = static_cast<int>(slot_dirs.size(0));
+    TORCH_CHECK(slot_dirs.size(1) == H, "slot_dirs hidden dim mismatch");
+    TORCH_CHECK(token_lora_indices.size(0) >= M, "token_lora_indices shorter than M");
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    rank1_abliterate_bf16_kernel<<<M, ABL_THREADS, 0, stream>>>(
+        reinterpret_cast<__nv_bfloat16*>(y.data_ptr<at::BFloat16>()),
+        token_lora_indices.data_ptr<int64_t>(),
+        slot_dirs.data_ptr<float>(),
+        slot_strengths.data_ptr<float>(),
+        slot_site_masks.data_ptr<int32_t>(),
+        y.stride(0),
+        H,
+        max_loras,
+        static_cast<int32_t>(site_bit)
+    );
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("head4r_rescore_bf16", &head4r_rescore_bf16, "4A: UVA pinned-host BF16 top-K FP32 rescore");
     m.def("nv4_ipc_alloc", &nv4_ipc_alloc, "4B: Allocate local NV4 IPC ring buffers and export handles");
@@ -1773,4 +1868,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("cold_join_and_scatter", &cold_join_and_scatter, "6: Join cold_stream and scatter CPU cold outputs into shared rows buffer");
     m.def("zen3_to_kfirst_u4", &zen3_to_kfirst_u4, "6B: Convert Zen-3 INT4 bank layout directly to K-first int32 on GPU for Marlin repack");
     m.def("cold_count_experts", &cold_count_experts, "6B: Count routed token-pairs per global cold expert on GPU");
+    m.def("rank1_abliterate_bf16", &rank1_abliterate_bf16, "7: Per-token deterministic FP32 rank-1 abliteration epilogue");
 }

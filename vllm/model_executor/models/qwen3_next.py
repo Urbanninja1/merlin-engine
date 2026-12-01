@@ -267,6 +267,9 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             hidden_states=hidden_states, router_logits=hidden_states
         )
         if replicated_shared_output is not None:
+            from vllm.stargate.abliteration import SITE_SHARED, maybe_apply_abliteration
+
+            maybe_apply_abliteration(replicated_shared_output, SITE_SHARED)
             final_hidden_states += replicated_shared_output
 
         if self.is_sequence_parallel and not already_sequence_parallel:

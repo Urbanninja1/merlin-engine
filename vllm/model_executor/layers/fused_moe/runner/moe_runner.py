@@ -804,7 +804,15 @@ class MoERunner(MoERunnerInterface):
         # Apply output transform (e.g. latent -> full dim)
         fused_output = self.apply_routed_output_transform(fused_output)
 
+        from vllm.stargate.abliteration import (
+            SITE_ROUTED,
+            SITE_SHARED,
+            maybe_apply_abliteration,
+        )
+
+        maybe_apply_abliteration(fused_output, SITE_ROUTED)
         if shared_output is not None:
+            maybe_apply_abliteration(shared_output, SITE_SHARED)
             result = shared_output + fused_output
         else:
             result = fused_output

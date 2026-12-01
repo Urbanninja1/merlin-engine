@@ -477,6 +477,15 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
         kv, _ = self.kv_proj(embeddings)
         key, value = kv.split(self.kv_proj.output_sizes, dim=-1)
+        from vllm.stargate.abliteration import (
+            SITE_PLE_V,
+            abliteration_active,
+            maybe_apply_abliteration,
+        )
+
+        if abliteration_active():
+            value = value.contiguous()
+            maybe_apply_abliteration(value, SITE_PLE_V)
         gated_output, conv_input = ple_gate(
             key,
             value,

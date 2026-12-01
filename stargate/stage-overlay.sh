@@ -82,6 +82,7 @@ import vllm._moe_C_stable_libtorch
 import vllm.vllm_flash_attn
 import vllm.stargate._stargate_merlin_ops as sg_ops
 import vllm.stargate._stargate_cpu_cold_moe as cpu_ops
+import vllm.stargate.abliteration
 import vllm.stargate.cold_stream
 import vllm.stargate.cpu_cold_moe
 import vllm.models.inkling2
@@ -105,6 +106,7 @@ for fn in (
     "cold_pack_inputs",
     "cold_launch_host",
     "cold_join_and_scatter",
+    "rank1_abliterate_bf16",
 ):
     assert hasattr(sg_ops, fn), f"missing CUDA op: {fn}"
 for fn in (

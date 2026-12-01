@@ -277,8 +277,11 @@ def build_for_speculator(speculator) -> DraftHeadGemm:
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
     name = type(speculator).__name__
-    if speculator.vllm_config.lora_config is not None:
-        raise ValueError(f"{KNOB}=1 does not support LoRA head adapters.")
+    lora_cfg = getattr(speculator.vllm_config, "lora_config", None)
+    if lora_cfg is not None:
+        tm = getattr(lora_cfg, "target_modules", None)
+        if tm is None or "lm_head" in tm:
+            raise ValueError(f"{KNOB}=1 does not support LoRA head adapters.")
     if (
         getattr(type(speculator), "compute_draft_logits", None)
         is not DraftModelSpeculator.compute_draft_logits
