@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Shared C++ ABI between _stargate_cpu_cold_moe.so (Zen-3 AVX2) and
-// _stargate_merlin_ops.so (sm_86 CUDA pack/scatter + cudaLaunchHostFunc).
+// _stargate_merlin_ops.so (sm_86 CUDA pack/scatter + doorbell / HostFunc).
 #pragma once
 
 #include <cstdint>
@@ -37,6 +37,21 @@ struct ColdStagingView {
     uint32_t max_pairs;
     uint32_t K;
 };
+
+// Two-cache-line pinned-memory GPU<->CPU doorbell (CUDA-graph-safe).
+// Line 0 (written by GPU via st.release.sys, read by CPU via __ATOMIC_ACQUIRE):
+//   req_seq   : monotonically increasing per-dispatch sequence number
+//   layer_ptr : opaque CpuColdLayer* for the dispatched layer
+// Line 1 (written by CPU via __ATOMIC_RELEASE, read by GPU via ld.acquire.sys):
+//   ack_seq   : matches req_seq once cold_out stores are globally visible
+struct alignas(64) ColdDoorbell {
+    volatile uint64_t req_seq;
+    volatile uint64_t layer_ptr;
+    uint64_t _pad0[6];
+    volatile uint64_t ack_seq;
+    uint64_t _pad1[7];
+};
+static_assert(sizeof(ColdDoorbell) == 128, "ColdDoorbell must occupy 2 cache lines");
 
 using ColdExecFn = void (*)(void* layer_ptr, const ColdStagingView* staging);
 

@@ -582,21 +582,62 @@ class PleFileTable:
 
     # ----------------------------------------------------------------- warm-up
 
+    @staticmethod
+    def _cma_free_bytes() -> int:
+        try:
+            with open("/proc/meminfo", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("CmaFree:"):
+                        return int(line.split()[1]) * 1024
+        except OSError:
+            pass
+        return 0
+
     def warm_room_bytes(self, tier_gib: int, ranks: int) -> tuple[int, str]:
         """What the page cache could hold now, less the KV arena still to come.
 
         READY comes before the KV arenas are allocated, so MemAvailable still counts
         them, all of them: locked memory on the host may be another server's.
+        Also subtract CmaFree so contiguous DMA reserves don't fool warm-up into
+        triggering MGLRU generation eviction.
         """
         from vllm.merlin.kv_host_tier import host_memory
 
         _, available, source = host_memory()
-        return available - max(0, tier_gib) * ranks * 2**30 - WARM_HEADROOM_BYTES, source
+        available = max(0, available - self._cma_free_bytes())
+        reserve_raw = (os.environ.get("STARGATE_PLE_WARM_RESERVE_GIB", "") or "").strip()
+        headroom = (
+            max(WARM_HEADROOM_BYTES, int(float(reserve_raw) * 2**30))
+            if reserve_raw
+            else WARM_HEADROOM_BYTES
+        )
+        return available - max(0, tier_gib) * ranks * 2**30 - headroom, source
 
     def start_warm(self, stop: threading.Event, tier_gib: int = 0, ranks: int = 1) -> None:
-        """After READY: warm the table if the page cache can hold all of it."""
+        """After READY: warm the table if the page cache can hold it (supports optional
+        Stargate delayed + bounded-budget partial page-cache warming)."""
         if not self.warm_requested:
             logger.info("PLE store: warm-up off; the table stays cold until requests touch it")
+            return
+        delay_raw = (os.environ.get("STARGATE_PLE_WARM_DELAY_S", "") or "").strip()
+        delay_s = max(0.0, float(delay_raw)) if delay_raw else 0.0
+        partial = (os.environ.get("STARGATE_PLE_WARM_PARTIAL", "") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        if delay_s > 0.0:
+            # Delay inside daemon thread so GPU worker finishes allocating CPU cold bank
+            # and KV host arena before measuring real post-load MemAvailable.
+            self.warm_state = "running"
+            self._warm_thread = threading.Thread(
+                target=self._warm,
+                args=(stop, delay_s, partial, tier_gib, ranks),
+                name="ple-store-warm",
+                daemon=True,
+            )
+            self._warm_thread.start()
             return
         try:
             room, source = self.warm_room_bytes(tier_gib, ranks)
@@ -604,7 +645,7 @@ class PleFileTable:
             self.warm_state = "skipped"
             logger.warning("PLE store: warm-up skipped: no host memory reading (%s)", error)
             return
-        if room < self.table_bytes():
+        if not partial and room < self.table_bytes():
             self.warm_state = "skipped"
             logger.info(
                 "PLE store: warm-up skipped: the page cache could hold %.1f GiB (%s, less the "
@@ -614,31 +655,116 @@ class PleFileTable:
                 self.table_bytes() / 2**30,
             )
             return
+        if room <= 0:
+            self.warm_state = "skipped"
+            logger.info(
+                "PLE store: warm-up skipped: no page-cache room after reserve (%s)",
+                source,
+            )
+            return
         self.warm_state = "running"
         self._warm_thread = threading.Thread(
-            target=self._warm, args=(stop,), name="ple-store-warm", daemon=True
+            target=self._warm,
+            args=(stop, 0.0, partial, tier_gib, ranks),
+            name="ple-store-warm",
+            daemon=True,
         )
         self._warm_thread.start()
 
-    def _warm(self, stop: threading.Event) -> None:
+    def _warm(
+        self,
+        stop: threading.Event,
+        delay_s: float = 0.0,
+        partial: bool = False,
+        tier_gib: int = 0,
+        ranks: int = 1,
+    ) -> None:
         """A read error here fails this process like a SIGBUS would; the watchdog takes it from there."""
         try:
+            if delay_s > 0.0:
+                if stop.wait(delay_s):
+                    return
+            reserve_raw = (os.environ.get("STARGATE_PLE_WARM_RESERVE_GIB", "") or "").strip()
+            reserve_bytes = (
+                max(WARM_HEADROOM_BYTES, int(float(reserve_raw) * 2**30))
+                if reserve_raw
+                else WARM_HEADROOM_BYTES
+            )
+            table_bytes = self.table_bytes()
+            max_bytes = table_bytes
+            min_avail_bytes = 0
+            if delay_s > 0.0 or partial:
+                from vllm.merlin.kv_host_tier import host_memory
+
+                _, available, source = host_memory()
+                available = max(0, available - self._cma_free_bytes())
+                # After delay_s, model/cold-bank/KV allocations have settled; check live reserve directly.
+                eff_tier = 0 if delay_s > 0.0 else max(0, tier_gib) * ranks * 2**30
+                room = available - eff_tier - reserve_bytes
+                if not partial and room < table_bytes:
+                    self.warm_state = "skipped"
+                    logger.info(
+                        "PLE store: delayed warm-up skipped: room %.1f GiB (%s) < table %.1f GiB",
+                        max(room, 0) / 2**30,
+                        source,
+                        table_bytes / 2**30,
+                    )
+                    return
+                if room <= 0:
+                    self.warm_state = "skipped"
+                    logger.info(
+                        "PLE store: warm-up skipped: room %.1f GiB (%s) <= 0 (reserve %.1f GiB)",
+                        room / 2**30,
+                        source,
+                        reserve_bytes / 2**30,
+                    )
+                    return
+                max_bytes = min(table_bytes, room)
+                min_avail_bytes = reserve_bytes
+
             began = time.monotonic()
-            if not self._warm_read(stop):
+            logger.info(
+                "PLE store: warm-up starting (budget %.1f/%.1f GiB, reserve %.1f GiB, partial=%s)",
+                max_bytes / 2**30,
+                table_bytes / 2**30,
+                reserve_bytes / 2**30,
+                partial,
+            )
+            ok, read_bytes = self._warm_read(
+                stop, max_bytes=max_bytes, min_avail_bytes=min_avail_bytes
+            )
+            if not ok:
                 return
             read_done = time.monotonic()
-            populated = self._populate(stop)
+            full_read = read_bytes >= table_bytes
+            populated = False
+            if full_read:
+                can_pop = True
+                if min_avail_bytes > 0:
+                    from vllm.merlin.kv_host_tier import host_memory
+
+                    can_pop = host_memory()[1] >= min_avail_bytes
+                if can_pop:
+                    populated = self._populate(stop)
             if stop.is_set():
                 return
             residency = self.residency()
             self._quiet = self._quiet or (residency is not None and residency >= WARM_RESIDENCY)
             self.warm_state = "done"
             logger.info(
-                "PLE store: warm-up done in %.1f s (read %.1f s, map %.1f s%s), residency %s",
+                "PLE store: warm-up done in %.1f s (%.1f/%.1f GiB, read %.1f s, map %.1f s%s), residency %s",
                 time.monotonic() - began,
+                read_bytes / 2**30,
+                table_bytes / 2**30,
                 read_done - began,
                 time.monotonic() - read_done,
-                "" if populated else "; populate unavailable, first touches take minor faults",
+                ""
+                if populated
+                else (
+                    "; partial budget warm"
+                    if not full_read
+                    else "; populate unavailable, first touches take minor faults"
+                ),
                 "unknown" if residency is None else f"{100 * residency:.1f} %",
             )
         except OSError as error:
@@ -654,24 +780,74 @@ class PleFileTable:
             self.warm_state = "failed"
             logger.warning("PLE store: warm-up stopped: %s", error)
 
-    def _warm_read(self, stop: threading.Event) -> bool:
-        """Fill the page cache through fds of their own; False when stopped. /proc: the same inodes the maps hold."""
-        buffer = bytearray(WARM_READ_BYTES)
-        for file_index, lo, hi in self._spans:
+    def _warm_read(
+        self,
+        stop: threading.Event,
+        max_bytes: int | None = None,
+        min_avail_bytes: int = 0,
+    ) -> tuple[bool, int]:
+        """Fill the page cache through fds of their own using 4 parallel threads;
+        False when stopped. /proc: the same inodes the maps hold."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        lock = threading.Lock()
+        state = {"read_total": 0, "next_check": 512 << 20, "budget_hit": False}
+
+        def read_span(span: tuple[int, int, int]) -> None:
+            file_index, lo, hi = span
+            buffer = bytearray(WARM_READ_BYTES)
             fd = os.open(f"/proc/self/fd/{self._fds[file_index]}", os.O_RDONLY)
             try:
-                os.posix_fadvise(fd, lo, hi - lo, os.POSIX_FADV_SEQUENTIAL)
                 at = lo
                 while at < hi:
                     if stop.is_set():
-                        return False
-                    got = os.preadv(fd, [buffer], at)  # releases the GIL
+                        return
+                    with lock:
+                        if state["budget_hit"]:
+                            return
+                        if max_bytes is not None and state["read_total"] >= max_bytes:
+                            state["budget_hit"] = True
+                            return
+                        rem = (
+                            (max_bytes - state["read_total"])
+                            if max_bytes is not None
+                            else (hi - at)
+                        )
+                        check_now = (
+                            min_avail_bytes > 0
+                            and state["read_total"] >= state["next_check"]
+                        )
+                        if check_now:
+                            state["next_check"] = state["read_total"] + (512 << 20)
+                    if check_now:
+                        from vllm.merlin.kv_host_tier import host_memory
+
+                        avail_non_cma = max(0, host_memory()[1] - self._cma_free_bytes())
+                        if avail_non_cma < min_avail_bytes:
+                            with lock:
+                                state["budget_hit"] = True
+                            return
+                    want = min(len(buffer), hi - at, max(0, rem))
+                    if want <= 0:
+                        return
+                    view = memoryview(buffer)[:want]
+                    got = os.preadv(fd, [view], at)  # releases the GIL
                     if got <= 0:
                         raise OSError(errno.EIO, f"{self._paths[file_index]}: short read at {at}")
                     at += got
+                    with lock:
+                        state["read_total"] += got
             finally:
                 os.close(fd)
-        return True
+
+        n_workers = min(4, max(1, len(self._spans)))
+        if n_workers <= 1:
+            for sp in self._spans:
+                read_span(sp)
+        else:
+            with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="ple-warm") as ex:
+                list(ex.map(read_span, self._spans))
+        return (not stop.is_set()), int(state["read_total"])
 
     def _populate(self, stop: threading.Event) -> bool:
         """Map the now-cached table: no IO, and no minor fault per first touch afterwards.

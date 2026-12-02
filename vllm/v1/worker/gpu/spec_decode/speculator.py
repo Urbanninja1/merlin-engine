@@ -558,6 +558,12 @@ class DraftModelSpeculator(BaseSpeculator):
         head = getattr(self.model, "lm_head", None)
         if isinstance(head, PPMissingLayer):
             return  # non-last PP stage: no logits here
+        if isinstance(head, QuantizedDraftLMHead) and head.mode == mode:
+            logger.info(
+                "Draft lm_head: reusing shared target %s Marlin head (0 extra VRAM)",
+                mode.upper(),
+            )
+            return
         if (
             type(head) is not ParallelLMHead
             or not isinstance(head.quant_method, UnquantizedEmbeddingMethod)

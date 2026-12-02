@@ -35,6 +35,18 @@ def head4r_enabled() -> bool:
     return env_flag("STARGATE_HEAD4R", default=False)
 
 
+def target_lm_head_quant_mode() -> str | None:
+    """Return 'int4' or 'int8' when STARGATE_TARGET_LM_HEAD_INT4 is enabled, else None."""
+    raw = (os.environ.get("STARGATE_TARGET_LM_HEAD_INT4", "") or "").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return None
+    if raw in ("1", "true", "yes", "on", "int4"):
+        return "int4"
+    if raw == "int8":
+        return "int8"
+    raise ValueError(f"STARGATE_TARGET_LM_HEAD_INT4 must be 0/1/int4/int8 (got {raw!r})")
+
+
 class _Head4RState:
     def __init__(self) -> None:
         self.loaded = False
@@ -48,6 +60,70 @@ class _Head4RState:
         self.k: int = int(os.environ.get("STARGATE_HEAD4R_K", "128"))
         self.force_tokens_gpu: torch.Tensor | None = None
         self.ops: Any = None
+
+    def register_weight(
+        self,
+        weight: torch.Tensor,
+        device: torch.device,
+        org_vocab_size: int | None = None,
+    ) -> bool:
+        """Pin an already-loaded TP=1 BF16 lm_head weight directly into UVA host RAM.
+
+        Avoids hardcoding a safetensors shard path when quantizing the target
+        lm_head in-place (e.g. STARGATE_TARGET_LM_HEAD_INT4=1 + STARGATE_HEAD4R=1).
+        """
+        if weight.ndim != 2:
+            return False
+        w = weight.detach()
+        if org_vocab_size is not None and 0 < org_vocab_size < w.shape[0]:
+            w = w[:org_vocab_size]
+        vocab_size, hidden_size = int(w.shape[0]), int(w.shape[1])
+        w_cpu = w.to(device="cpu", dtype=torch.bfloat16).contiguous()
+        del w
+        try:
+            if device.type == "cuda":
+                from vllm.stargate import _stargate_merlin_ops as ops
+                from vllm.stargate.pinned_arena import (
+                    pin_tensor_uva_exact,
+                    trim_glibc_heap,
+                )
+
+                self.ops = ops
+                self.weight_cpu_pinned, self.weight_uva = pin_tensor_uva_exact(w_cpu)
+                del w_cpu
+                trim_glibc_heap()
+            else:
+                self.ops = None
+                self.weight_cpu_pinned = w_cpu
+                self.weight_uva = w_cpu
+
+            self.h_start = 0
+            self.h_end = hidden_size
+            self.tp_size = 1
+            self.vocab_size = vocab_size
+            self.k = int(os.environ.get("STARGATE_HEAD4R_K", "128"))
+
+            raw_force = os.environ.get("STARGATE_HEAD4R_FORCE_TOKENS", "").strip()
+            if raw_force:
+                force_ids = [int(x) for x in raw_force.split(",") if x.strip()]
+            else:
+                force_ids = list(DEFAULT_AUTOTRUST_VERBALIZERS)
+            force_ids = [tid for tid in force_ids if 0 <= tid < vocab_size]
+            self.force_tokens_gpu = torch.tensor(force_ids, dtype=torch.int64, device=device)
+            self.disabled = False
+            self.loaded = True
+            logger.info(
+                "head4r: registered live BF16 lm_head weight [%d, %d] in pinned UVA host RAM "
+                "(%.2f GiB host RAM, 0 GiB VRAM, K=%d)",
+                vocab_size,
+                hidden_size,
+                self.weight_cpu_pinned.nbytes / (1024**3),
+                self.k,
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("head4r: register_weight failed (%s); falling back", exc)
+            return False
 
     def ensure_loaded(self, device: torch.device, hidden_size: int, vocab_size: int) -> bool:
         if self.disabled:
@@ -131,6 +207,110 @@ class _Head4RState:
 
 
 _STATE = _Head4RState()
+
+
+def register_head4r_weight(
+    weight: torch.Tensor,
+    device: torch.device,
+    org_vocab_size: int | None = None,
+) -> bool:
+    return _STATE.register_weight(weight, device, org_vocab_size=org_vocab_size)
+
+
+def maybe_quantize_target_lm_head(target_model: torch.nn.Module) -> bool:
+    """Optionally quantize the target model's BF16 lm_head to Marlin INT4/INT8
+    in-place (opt-in via STARGATE_TARGET_LM_HEAD_INT4=1) and pin its exact BF16
+    weight into head4r host UVA RAM so target logits keep exact top-K BF16/FP32
+    accuracy while target + MTP drafter share one single 0.31 GiB INT4 head.
+
+    Runs after load_lora_model() and before speculator.load_model().
+    """
+    mode = target_lm_head_quant_mode()
+    if mode is None:
+        return False
+
+    import gc
+
+    from vllm.model_executor.layers.draft_lm_head_quant import QuantizedDraftLMHead
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        UnquantizedEmbeddingMethod,
+    )
+
+    owner = (
+        target_model.get_language_model()
+        if hasattr(target_model, "get_language_model")
+        else target_model
+    )
+    head = getattr(owner, "lm_head", None)
+    if head is None and owner is not target_model:
+        owner = target_model
+        head = getattr(owner, "lm_head", None)
+    if head is None or isinstance(head, QuantizedDraftLMHead):
+        return False
+    if (
+        type(head) is not ParallelLMHead
+        or not isinstance(head.quant_method, UnquantizedEmbeddingMethod)
+        or not head.weight.is_floating_point()
+    ):
+        logger.warning(
+            "target_lm_head_quant: skipping unsupported lm_head type %s",
+            type(head).__name__,
+        )
+        return False
+    inner = getattr(owner, "model", None)
+    if inner is not None and getattr(inner, "embed_tokens", None) is head:
+        logger.warning("target_lm_head_quant: skipping tied embed_tokens/lm_head")
+        return False
+
+    weight = head.weight
+    device = weight.device
+    old_bytes = weight.numel() * weight.element_size()
+
+    if head4r_enabled():
+        if head.tp_size == 1:
+            ok = register_head4r_weight(
+                weight,
+                device=device,
+                org_vocab_size=getattr(head, "org_vocab_size", None),
+            )
+            if not ok:
+                logger.warning(
+                    "target_lm_head_quant: head4r weight registration failed; keeping BF16 target lm_head"
+                )
+                return False
+        else:
+            logger.info(
+                "target_lm_head_quant: TP=%d > 1; head4r will load hidden-sharded BF16 weight from STARGATE_HEAD4R_WEIGHT_PATH",
+                head.tp_size,
+            )
+
+    q_head = QuantizedDraftLMHead(head, mode)
+    new_bytes = (
+        q_head.qweight.numel() * q_head.qweight.element_size()
+        + q_head.scales.numel() * q_head.scales.element_size()
+    )
+    owner.lm_head = q_head
+
+    # Break Parameter.weight_loader -> bound method refcycle so CUDA frees the BF16 weight immediately.
+    del weight
+    head._parameters.clear()
+    head._buffers.clear()
+    del head
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    logger.info(
+        "target_lm_head_quant: replaced target BF16 lm_head (%.1f MiB) with shared %s Marlin head "
+        "(%.1f MiB, net VRAM saved %.1f MiB, head4r=%s)",
+        old_bytes / (1024**2),
+        mode.upper(),
+        new_bytes / (1024**2),
+        (old_bytes - new_bytes) / (1024**2),
+        head4r_enabled(),
+    )
+    return True
 
 
 def maybe_apply_head4r(

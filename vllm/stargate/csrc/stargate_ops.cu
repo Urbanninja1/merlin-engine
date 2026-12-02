@@ -1305,6 +1305,11 @@ struct ColdStaging {
     uint16_t* d_cold_x = nullptr;
     uint16_t* h_cold_out = nullptr;
     uint16_t* d_cold_out = nullptr;
+    stargate::cold::ColdDoorbell* h_doorbell = nullptr;
+    stargate::cold::ColdDoorbell* d_doorbell = nullptr;
+    stargate::cold::ColdStagingView h_view{};
+    uint64_t* d_doorbell_seq = nullptr;
+    uint64_t* d_doorbell_expected = nullptr;
     int32_t* d_compact_to_tok = nullptr;
     uint32_t* d_counts = nullptr;  // [2]: [0]=n_cold_pairs, [1]=n_cold_toks (GPU L2 fast check)
     uint32_t max_tokens = 0;
@@ -1314,6 +1319,43 @@ struct ColdStaging {
     cudaEvent_t ev_pack = nullptr;
     cudaEvent_t ev_cpu = nullptr;
 };
+
+__global__ void cold_doorbell_ring_kernel(
+    stargate::cold::ColdDoorbell* __restrict__ d_doorbell,
+    uint64_t* __restrict__ d_seq,
+    uint64_t* __restrict__ d_expected,
+    const uint32_t* __restrict__ d_counts,
+    uint64_t layer_ptr
+) {
+    if (d_counts[0] == 0u) {
+        *d_expected = 0ULL;
+        return;
+    }
+    const uint64_t seq = (*d_seq) + 1ULL;
+    *d_seq = seq;
+    *d_expected = seq;
+    d_doorbell->layer_ptr = layer_ptr;
+    __threadfence_system();
+    asm volatile("st.release.sys.global.u64 [%0], %1;"
+                 :: "l"(&d_doorbell->req_seq), "l"(seq) : "memory");
+}
+
+__global__ void cold_doorbell_wait_kernel(
+    const stargate::cold::ColdDoorbell* __restrict__ d_doorbell,
+    const uint64_t* __restrict__ d_expected
+) {
+    const uint64_t target = *d_expected;
+    if (target == 0ULL) return;
+    uint64_t ack = 0ULL;
+    for (;;) {
+        asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                     : "=l"(ack) : "l"(&d_doorbell->ack_seq) : "memory");
+        if (ack >= target) break;
+#if __CUDA_ARCH__ >= 700
+        __nanosleep(256);
+#endif
+    }
+}
 
 static void CUDART_CB stargate_cold_host_trampoline(void* user_data) {
     auto* ctx = static_cast<stargate::cold::ColdCallbackCtx*>(user_data);
@@ -1482,12 +1524,28 @@ int64_t cold_staging_create(int64_t max_tokens, int64_t max_pairs, int64_t K) {
     STARGATE_CUDA_CHECK(cudaHostAlloc(&st->h_meta, static_cast<size_t>(max_pairs) * sizeof(stargate::cold::ColdPairMeta), flags));
     STARGATE_CUDA_CHECK(cudaHostAlloc(&st->h_cold_x, static_cast<size_t>(max_tokens) * static_cast<size_t>(K) * sizeof(uint16_t), flags));
     STARGATE_CUDA_CHECK(cudaHostAlloc(&st->h_cold_out, static_cast<size_t>(max_pairs) * static_cast<size_t>(K) * sizeof(uint16_t), flags));
+    STARGATE_CUDA_CHECK(cudaHostAlloc(&st->h_doorbell, sizeof(stargate::cold::ColdDoorbell), flags));
     std::memset(st->h_header, 0, sizeof(stargate::cold::ColdHeader));
+    std::memset(st->h_doorbell, 0, sizeof(stargate::cold::ColdDoorbell));
+
+    st->h_view.header = st->h_header;
+    st->h_view.meta = st->h_meta;
+    st->h_view.cold_x = st->h_cold_x;
+    st->h_view.cold_out = st->h_cold_out;
+    st->h_view.max_tokens = st->max_tokens;
+    st->h_view.max_pairs = st->max_pairs;
+    st->h_view.K = st->K;
 
     STARGATE_CUDA_CHECK(cudaHostGetDevicePointer(&st->d_header, st->h_header, 0));
     STARGATE_CUDA_CHECK(cudaHostGetDevicePointer(&st->d_meta, st->h_meta, 0));
     STARGATE_CUDA_CHECK(cudaHostGetDevicePointer(&st->d_cold_x, st->h_cold_x, 0));
     STARGATE_CUDA_CHECK(cudaHostGetDevicePointer(&st->d_cold_out, st->h_cold_out, 0));
+    STARGATE_CUDA_CHECK(cudaHostGetDevicePointer(&st->d_doorbell, st->h_doorbell, 0));
+
+    STARGATE_CUDA_CHECK(cudaMalloc(&st->d_doorbell_seq, sizeof(uint64_t)));
+    STARGATE_CUDA_CHECK(cudaMemset(st->d_doorbell_seq, 0, sizeof(uint64_t)));
+    STARGATE_CUDA_CHECK(cudaMalloc(&st->d_doorbell_expected, sizeof(uint64_t)));
+    STARGATE_CUDA_CHECK(cudaMemset(st->d_doorbell_expected, 0, sizeof(uint64_t)));
 
     STARGATE_CUDA_CHECK(cudaMalloc(&st->d_compact_to_tok, static_cast<size_t>(max_tokens) * sizeof(int32_t)));
     STARGATE_CUDA_CHECK(cudaMalloc(&st->d_counts, 2 * sizeof(uint32_t)));
@@ -1507,11 +1565,23 @@ void cold_staging_destroy(int64_t handle) {
     if (st->cold_stream) cudaStreamDestroy(st->cold_stream);
     if (st->d_counts) cudaFree(st->d_counts);
     if (st->d_compact_to_tok) cudaFree(st->d_compact_to_tok);
+    if (st->d_doorbell_expected) cudaFree(st->d_doorbell_expected);
+    if (st->d_doorbell_seq) cudaFree(st->d_doorbell_seq);
+    if (st->h_doorbell) cudaFreeHost(st->h_doorbell);
     if (st->h_cold_out) cudaFreeHost(st->h_cold_out);
     if (st->h_cold_x) cudaFreeHost(st->h_cold_x);
     if (st->h_meta) cudaFreeHost(st->h_meta);
     if (st->h_header) cudaFreeHost(st->h_header);
     delete st;
+}
+
+std::tuple<int64_t, int64_t> cold_staging_doorbell_info(int64_t handle) {
+    auto* st = reinterpret_cast<ColdStaging*>(handle);
+    TORCH_CHECK(st != nullptr && st->h_doorbell != nullptr, "cold_staging_doorbell_info: null handle");
+    return std::make_tuple(
+        reinterpret_cast<int64_t>(st->h_doorbell),
+        reinterpret_cast<int64_t>(&st->h_view)
+    );
 }
 
 int64_t cold_callback_ctx_create(int64_t layer_ptr, int64_t staging_handle, int64_t exec_fn_ptr) {
@@ -1640,6 +1710,44 @@ void cold_join_and_scatter(torch::Tensor rows, int64_t staging_handle, bool over
     );
 }
 
+void cold_launch_doorbell(int64_t layer_ptr, int64_t staging_handle) {
+    auto* st = reinterpret_cast<ColdStaging*>(staging_handle);
+    TORCH_CHECK(layer_ptr != 0 && st != nullptr && st->d_doorbell != nullptr,
+                "cold_launch_doorbell: null handle");
+    cudaStream_t main_stream = at::cuda::getCurrentCUDAStream();
+    cold_doorbell_ring_kernel<<<1, 1, 0, main_stream>>>(
+        st->d_doorbell,
+        st->d_doorbell_seq,
+        st->d_doorbell_expected,
+        st->d_counts,
+        static_cast<uint64_t>(layer_ptr)
+    );
+}
+
+void cold_wait_and_scatter_doorbell(torch::Tensor rows, int64_t staging_handle) {
+    auto* st = reinterpret_cast<ColdStaging*>(staging_handle);
+    TORCH_CHECK(st != nullptr && st->d_doorbell != nullptr, "cold_wait_and_scatter_doorbell: null handle");
+    TORCH_CHECK(rows.is_cuda() && rows.dtype() == torch::kBFloat16 && rows.is_contiguous());
+    const int n_rows = static_cast<int>(rows.size(0));
+    const int K = static_cast<int>(rows.size(1));
+    TORCH_CHECK(static_cast<uint32_t>(K) == st->K, "cold_wait_and_scatter_doorbell: K mismatch");
+    if (n_rows == 0) return;
+
+    cudaStream_t main_stream = at::cuda::getCurrentCUDAStream();
+    cold_doorbell_wait_kernel<<<1, 1, 0, main_stream>>>(
+        st->d_doorbell,
+        st->d_doorbell_expected
+    );
+    const int blocks = (n_rows < 128) ? n_rows : 128;
+    cold_scatter_outputs_kernel<<<blocks, 256, 0, main_stream>>>(
+        st->d_cold_out,
+        st->d_meta,
+        reinterpret_cast<uint16_t*>(rows.data_ptr<at::BFloat16>()),
+        st->d_counts,
+        K
+    );
+}
+
 // =========================================================================
 // Section 6B: Stage-3 Hybrid Prefill — GPU Zen-3 -> K-first INT4 unpack &
 //             per-expert cold routing counter (eager prefill only, zero dup RAM)
@@ -1708,6 +1816,101 @@ void zen3_to_kfirst_u4(torch::Tensor zen3_u8, torch::Tensor kfirst_i32) {
     );
 }
 
+// Direct 1-kernel batched conversion from Zen-3 host bank layout
+//   [B, N_out/8, K_in/128, 32, 16] uint8
+// straight into Marlin W4A16 (num_bits=4, is_a_8bit=false) repacked layout
+//   [B, K_in/16, N_out * 2] int32
+// Bit-for-bit identical to zen3_to_kfirst_u4 + vllm._custom_ops.gptq_marlin_moe_repack,
+// eliminating intermediate kfirst_buf (50 MiB VRAM), 64x/batch Python loop, and all allocs.
+__global__ void zen3_to_marlin_u4_kernel(
+    const uint8_t* __restrict__ zen3,
+    uint32_t* __restrict__ marlin_out,
+    int B,
+    int K_in,
+    int N_out
+) {
+    const int k_tiles = K_in >> 4;   // K_in / 16
+    const int n_tiles = N_out >> 6;  // N_out / 64
+    const int64_t words_per_exp = static_cast<int64_t>(k_tiles) * n_tiles * 128;
+    const int64_t total = static_cast<int64_t>(B) * words_per_exp;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int64_t b = idx / words_per_exp;
+    const int64_t rem = idx - b * words_per_exp;
+    const int idx_in_tile = static_cast<int>(rem & 127);
+    const int tile_idx = static_cast<int>(rem >> 7);
+    const int k_tile_id = tile_idx / n_tiles;
+    const int n_tile_id = tile_idx - k_tile_id * n_tiles;
+
+    const int warp_id = idx_in_tile & 3;
+    const int th_id = idx_in_tile >> 2;
+    const int tc_col = th_id >> 2;        // 0..7 -> row r inside 8-row block
+    const int tc_row = (th_id & 3) << 1;  // 0, 2, 4, 6
+
+    const int nb_total = N_out >> 3;
+    const int G = K_in >> 7;
+    const int nb1 = (n_tile_id << 3) + (warp_id << 1);
+
+    const int kA = (k_tile_id << 4) + tc_row;
+    const int g = kA >> 7;
+    const int k_in_g = kA & 127;
+    const int qA = k_in_g >> 2;
+    const int qB = qA + 2;  // kA + 8 is always in the same 128-element K-group!
+    const int boff = ((k_in_g & 2) ? 8 : 0) + tc_col;
+
+    const int64_t g_stride = 512;
+    const int64_t nb_stride = static_cast<int64_t>(G) * g_stride;
+    const int64_t exp_base = b * static_cast<int64_t>(nb_total) * nb_stride;
+    const int64_t base1 = exp_base + static_cast<int64_t>(nb1) * nb_stride + static_cast<int64_t>(g) * g_stride;
+    const int64_t base2 = base1 + nb_stride;
+
+    const uint8_t b1A = zen3[base1 + (qA << 4) + boff];
+    const uint8_t b1B = zen3[base1 + (qB << 4) + boff];
+    const uint8_t b2A = zen3[base2 + (qA << 4) + boff];
+    const uint8_t b2B = zen3[base2 + (qB << 4) + boff];
+
+    const uint32_t v0 = b1A & 0x0Fu;
+    const uint32_t v1 = (b1A >> 4) & 0x0Fu;
+    const uint32_t v2 = b1B & 0x0Fu;
+    const uint32_t v3 = (b1B >> 4) & 0x0Fu;
+    const uint32_t v4 = b2A & 0x0Fu;
+    const uint32_t v5 = (b2A >> 4) & 0x0Fu;
+    const uint32_t v6 = b2B & 0x0Fu;
+    const uint32_t v7 = (b2B >> 4) & 0x0Fu;
+
+    // pack_idx = {0, 2, 4, 6, 1, 3, 5, 7}
+    const uint32_t res = v0 | (v2 << 4) | (v4 << 8) | (v6 << 12)
+                       | (v1 << 16) | (v3 << 20) | (v5 << 24) | (v7 << 28);
+    marlin_out[idx] = res;
+}
+
+void zen3_to_marlin_u4(torch::Tensor zen3_u8, torch::Tensor marlin_i32) {
+    TORCH_CHECK(zen3_u8.is_cuda() && zen3_u8.dtype() == torch::kUInt8 && zen3_u8.is_contiguous(),
+                "zen3_to_marlin_u4: zen3_u8 must be contiguous CUDA uint8 [B, N/8, K/128, 32, 16]");
+    TORCH_CHECK(zen3_u8.dim() == 5 && zen3_u8.size(3) == 32 && zen3_u8.size(4) == 16,
+                "zen3_to_marlin_u4: bad zen3_u8 shape");
+    TORCH_CHECK(marlin_i32.is_cuda() && marlin_i32.dtype() == torch::kInt32 && marlin_i32.is_contiguous(),
+                "zen3_to_marlin_u4: marlin_i32 must be contiguous CUDA int32 [B, K/16, N*2]");
+    const int B = static_cast<int>(zen3_u8.size(0));
+    const int N_out = static_cast<int>(zen3_u8.size(1)) * 8;
+    const int K_in = static_cast<int>(zen3_u8.size(2)) * 128;
+    TORCH_CHECK(N_out % 64 == 0 && K_in % 128 == 0, "zen3_to_marlin_u4: N_out%64 and K_in%128 required");
+    TORCH_CHECK(marlin_i32.dim() == 3 && marlin_i32.size(0) == B
+                && marlin_i32.size(1) == K_in / 16 && marlin_i32.size(2) == N_out * 2,
+                "zen3_to_marlin_u4: marlin_i32 shape mismatch");
+    if (B == 0) return;
+    const int64_t total = static_cast<int64_t>(B) * (K_in / 16) * (N_out * 2);
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    zen3_to_marlin_u4_kernel<<<blocks, threads, 0, stream>>>(
+        zen3_u8.data_ptr<uint8_t>(),
+        reinterpret_cast<uint32_t*>(marlin_i32.data_ptr<int32_t>()),
+        B, K_in, N_out
+    );
+}
+
 template <typename IdT>
 __global__ void cold_count_experts_kernel(
     const IdT* __restrict__ topk_ids,
@@ -1744,6 +1947,43 @@ void cold_count_experts(torch::Tensor topk_ids, torch::Tensor cold_map, torch::T
         TORCH_CHECK(topk_ids.dtype() == torch::kInt32, "topk_ids must be int32 or int64");
         cold_count_experts_kernel<int32_t><<<blocks, threads, 0, stream>>>(
             topk_ids.data_ptr<int32_t>(), cold_map.data_ptr<int32_t>(), counts_g.data_ptr<int32_t>(), total_pairs, G
+        );
+    }
+}
+
+template <typename IdT>
+__global__ void cold_count_all_experts_kernel(
+    const IdT* __restrict__ topk_ids,
+    int32_t* __restrict__ counts_g,
+    int total_pairs,
+    int G
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_pairs) return;
+    const int64_t g = static_cast<int64_t>(topk_ids[idx]);
+    if (g >= 0 && g < G) {
+        atomicAdd(&counts_g[g], 1);
+    }
+}
+
+void cold_count_all_experts(torch::Tensor topk_ids, torch::Tensor counts_g) {
+    TORCH_CHECK(topk_ids.is_cuda() && topk_ids.is_contiguous());
+    TORCH_CHECK(counts_g.is_cuda() && counts_g.dtype() == torch::kInt32 && counts_g.is_contiguous());
+    const int G = static_cast<int>(counts_g.numel());
+    const int total_pairs = static_cast<int>(topk_ids.numel());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    STARGATE_CUDA_CHECK(cudaMemsetAsync(counts_g.data_ptr<int32_t>(), 0, static_cast<size_t>(G) * sizeof(int32_t), stream));
+    if (total_pairs == 0) return;
+    constexpr int threads = 256;
+    const int blocks = (total_pairs + threads - 1) / threads;
+    if (topk_ids.dtype() == torch::kInt64) {
+        cold_count_all_experts_kernel<int64_t><<<blocks, threads, 0, stream>>>(
+            topk_ids.data_ptr<int64_t>(), counts_g.data_ptr<int32_t>(), total_pairs, G
+        );
+    } else {
+        TORCH_CHECK(topk_ids.dtype() == torch::kInt32, "topk_ids must be int32 or int64");
+        cold_count_all_experts_kernel<int32_t><<<blocks, threads, 0, stream>>>(
+            topk_ids.data_ptr<int32_t>(), counts_g.data_ptr<int32_t>(), total_pairs, G
         );
     }
 }
@@ -1897,15 +2137,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fused_add_rmsnorm_bf16", &fused_add_rmsnorm_bf16, "4B: Single-kernel FP32 ResidualAdd + standard RMSNorm for M > NV4_MAX_TOKENS");
     m.def("lora_shrink_expand_bf16", &lora_shrink_expand_bf16, "4C: Small-batch rank-aware skip-zero LoRA shrink+expand");
     m.def("gpu_suffix_override_i32", &gpu_suffix_override_i32, "5: Async-safe GPU suffix draft override on UVA all_token_ids");
-    m.def("cold_staging_create", &cold_staging_create, "6: Allocate pinned mapped staging + side stream for Stage-2 CPU cold experts");
+    m.def("cold_staging_create", &cold_staging_create, "6: Allocate pinned mapped staging + doorbell + side stream for Stage-2 CPU cold experts");
     m.def("cold_staging_destroy", &cold_staging_destroy, "6: Free Stage-2 ColdStaging");
+    m.def("cold_staging_doorbell_info", &cold_staging_doorbell_info, "6: Return (h_doorbell_ptr, h_view_ptr) for Stage-2 pinned-memory doorbell watcher");
     m.def("cold_callback_ctx_create", &cold_callback_ctx_create, "6: Create per-layer ColdCallbackCtx for cudaLaunchHostFunc");
     m.def("cold_callback_ctx_destroy", &cold_callback_ctx_destroy, "6: Free ColdCallbackCtx");
     m.def("cold_pack_inputs", &cold_pack_inputs, "6: Pack cold token activations and routing metadata to pinned UVA staging");
     m.def("cold_launch_host", &cold_launch_host, "6: Launch Stage-2 Zen-3 CPU cold-expert callback (overlapped or inline)");
     m.def("cold_join_and_scatter", &cold_join_and_scatter, "6: Join cold_stream and scatter CPU cold outputs into shared rows buffer");
+    m.def("cold_launch_doorbell", &cold_launch_doorbell, "6: Ring CUDA-graph-safe pinned-memory doorbell for Stage-2 Zen-3 CPU cold experts");
+    m.def("cold_wait_and_scatter_doorbell", &cold_wait_and_scatter_doorbell, "6: Wait on pinned-memory doorbell ack and scatter CPU cold outputs into rows");
     m.def("zen3_to_kfirst_u4", &zen3_to_kfirst_u4, "6B: Convert Zen-3 INT4 bank layout directly to K-first int32 on GPU for Marlin repack");
+    m.def("zen3_to_marlin_u4", &zen3_to_marlin_u4, "6B: Fused 1-kernel batched Zen-3 -> Marlin W4A16 repack (zero alloc, zero loop)");
     m.def("cold_count_experts", &cold_count_experts, "6B: Count routed token-pairs per global cold expert on GPU");
+    m.def("cold_count_all_experts", &cold_count_all_experts, "6B: Count routed token-pairs across all global experts on GPU");
     m.def("rank1_abliterate_bf16", &rank1_abliterate_bf16, "7: Per-token deterministic FP32 rank-1 abliteration epilogue");
     m.def("alloc_pinned_exact", &alloc_pinned_exact, "8: Exact-sized cudaHostAllocMapped byte buffer bypassing CachingHostAllocator");
     m.def("uva_view_of_pinned", &uva_view_of_pinned, "8: CUDA UVA view of a cudaHostAllocMapped CPU tensor");

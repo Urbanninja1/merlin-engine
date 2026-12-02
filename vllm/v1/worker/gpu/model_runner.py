@@ -626,6 +626,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 preinit_fast_lora_model(self.model)
                 preinit_abliteration(self.model, self.lora_config, self.device)
 
+            from vllm.stargate.head4r import maybe_quantize_target_lm_head
+
+            maybe_quantize_target_lm_head(self.model)
+
             if self.use_aux_hidden_state_outputs:
                 assert self.speculative_config is not None
                 set_eagle3_aux_hidden_state_layers(
@@ -2440,7 +2444,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # still uninitialised). One bool check once it has been emitted.
             e2_toggles.maybe_emit()
             from vllm.merlin import cold_experts
-            cold_experts.adaptive_step()  # between steps, outside graphs; off: 1 check
+            cold_experts.adaptive_step(
+                is_prefill=scheduler_output.total_num_scheduled_tokens > 32
+            )  # between steps, outside graphs; off: 1 check
             # Update the request states.
             # The deferred commit and the frees, in
             # the order kv_host_tier.update_finished_and_deferred picks.

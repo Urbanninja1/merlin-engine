@@ -335,3 +335,137 @@ def test_adaptive_copy_hot_weights_with_cpu_scales(monkeypatch: pytest.MonkeyPat
         assert torch.equal(split.hot_s2[1], s2[4])
     finally:
         layer.close()
+
+
+def test_mtp_cold_stream_gating(tmp_path: Path) -> None:
+    """Opt-in STARGATE_MTP_COLD_EXPERTS=1 routes MTP layer 48 to CPU with custom hot_frac."""
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "format": "merlin-cold-experts/1",
+                "num_layers": 2,
+                "num_experts": 16,
+                "ranking": {"0": list(range(16)), "1": list(range(16))},
+            }
+        )
+    )
+    cold_stream.clear_cache()
+
+    base_env = {
+        "STARGATE_COLD_EXPERTS_STREAM_LOAD": "1",
+        "STARGATE_CPU_COLD_EXPERTS": "1",
+        "MERLIN_COLD_EXPERTS": str(profile_path),
+        "MERLIN_COLD_EXPERTS_LAYERS": "0,1",
+        "MERLIN_COLD_EXPERTS_HOT_FRAC": "0.11",
+    }
+    assert cold_stream.cold_stream_weight_device("mtp.layers.48.mlp.experts", base_env) == (
+        None,
+        None,
+    )
+
+    class _FakeQwen4ExpMTP(torch.nn.Module):
+        pass
+
+    assert cold_stream.prepare_stream_state(_FakeQwen4ExpMTP(), environ=base_env) is None
+
+    mtp_env = {**base_env, "STARGATE_MTP_COLD_EXPERTS": "1", "STARGATE_MTP_HOT_FRAC": "0.25"}
+    assert cold_stream.cold_stream_weight_device("mtp.layers.48.mlp.experts", mtp_env) == (
+        torch.device("cpu"),
+        48,
+    )
+    st = cold_stream.prepare_stream_state(_FakeQwen4ExpMTP(), environ=mtp_env)
+    assert st is not None
+    assert st.is_mtp is True
+    assert st.hot_frac_override == pytest.approx(0.25)
+    assert st.use_cpu is True
+    cold_stream.clear_cache()
+
+
+def test_target_lm_head_quant_mode_and_head4r_register(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify STARGATE_TARGET_LM_HEAD_INT4 parsing and live BF16 head4r weight registration."""
+    from vllm.stargate import head4r
+
+    monkeypatch.delenv("STARGATE_TARGET_LM_HEAD_INT4", raising=False)
+    assert head4r.target_lm_head_quant_mode() is None
+    monkeypatch.setenv("STARGATE_TARGET_LM_HEAD_INT4", "1")
+    assert head4r.target_lm_head_quant_mode() == "int4"
+    monkeypatch.setenv("STARGATE_TARGET_LM_HEAD_INT4", "int8")
+    assert head4r.target_lm_head_quant_mode() == "int8"
+
+    st = head4r._Head4RState()
+    w = torch.randn(192, 64, dtype=torch.bfloat16)
+    ok = st.register_weight(w, device=torch.device("cpu"), org_vocab_size=150)
+    assert ok is True
+    assert st.loaded is True
+    assert st.vocab_size == 150
+    assert st.h_start == 0 and st.h_end == 64
+    assert st.weight_cpu_pinned is not None
+    assert tuple(st.weight_cpu_pinned.shape) == (150, 64)
+    assert torch.equal(st.weight_cpu_pinned, w[:150])
+
+
+def test_adaptive_step_prefill_warm_burst(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify adaptive_step skips mid-prefill swaps and triggers 1-shot warm burst on decode."""
+    from types import SimpleNamespace
+    from vllm.merlin import cold_experts as CE
+    from vllm.merlin import moe_repack_chunk
+
+    torch.manual_seed(31)
+    E, K, N = 6, 256, 128
+    w13 = torch.randint(-2**31, 2**31 - 1, (E, 2 * N, K // 8), dtype=torch.int32)
+    w2 = torch.randint(-2**31, 2**31 - 1, (E, K, N // 8), dtype=torch.int32)
+    s13 = (torch.randn(E, 2 * N, K // 128) * 0.02).to(torch.bfloat16)
+    s2 = (torch.randn(E, K, N // 128) * 0.02).to(torch.bfloat16)
+
+    monkeypatch.setattr(moe_repack_chunk, "chunk_bytes", lambda: 64 << 20)
+    monkeypatch.setattr(moe_repack_chunk, "repack_qweight", lambda t, **_kw: t.clone())
+
+    layer = cpu_cold_moe.create_layer(0, w13, w2, s13, s2)
+    old_reg = dict(CE._REG)
+    old_adapt = dict(CE._ADAPTIVE)
+    try:
+        CE._REG.clear()
+        CE._ADAPTIVE.update(
+            {"steps": 0, "settings": CE.AdaptiveSettings(period=8, swaps=2, window=64, margin=2.0, mmax=32), "atexit": True, "epoch": 0, "prefill_warm_pending": False}
+        )
+        split = SimpleNamespace(
+            name="layer0",
+            layer=0,
+            plan=SimpleNamespace(n_local=E, n_hot=2),
+            cpu_layer=layer,
+            scale1=s13,
+            scale2=s2,
+            hot_w1=w13[:2].clone(),
+            hot_w2=w2[:2].clone(),
+            hot_s1=s13[:2].clone(),
+            hot_s2=s2[:2].clone(),
+            hot_map=torch.tensor([0, 1, -1, -1, -1, -1], dtype=torch.int32),
+            cold_map=torch.tensor([-1, -1, 2, 3, 4, 5], dtype=torch.int32),
+            row_global=torch.tensor([0, 1], dtype=torch.long),
+            row_local=torch.tensor([0, 1], dtype=torch.long),
+            counts=torch.tensor([0.0, 0.0, 10.0, 8.0, 1.0, 0.0], dtype=torch.float32),
+            moved=None,
+        )
+        CE._REG[12345] = split
+
+        # During prefill: must NOT swap yet.
+        CE.mark_prefill_warm_pending()
+        CE.adaptive_step(is_prefill=True)
+        assert CE._ADAPTIVE["prefill_warm_pending"] is True
+        assert CE._ADAPTIVE["steps"] == 0
+        assert split.row_global.tolist() == [0, 1]
+
+        # First decode step: fires 1-shot warm burst immediately (swaps 2,3 into slots 0,1).
+        CE.adaptive_step(is_prefill=False)
+        assert CE._ADAPTIVE["prefill_warm_pending"] is False
+        assert CE._ADAPTIVE["steps"] == 1
+        assert set(split.row_global.tolist()) == {2, 3}
+        assert split.hot_map[2].item() >= 0 and split.hot_map[3].item() >= 0
+        assert split.cold_map[0].item() == 0 and split.cold_map[1].item() == 1
+    finally:
+        CE._REG.clear()
+        CE._REG.update(old_reg)
+        CE._ADAPTIVE.clear()
+        CE._ADAPTIVE.update(old_adapt)
+        layer.close()

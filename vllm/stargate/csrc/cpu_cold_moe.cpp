@@ -32,6 +32,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -173,6 +174,45 @@ SG_INLINE float bf16_to_fp32_scalar(uint16_t b) {
 
 SG_INLINE float bf16_round_f32(float f) {
     return bf16_to_fp32_scalar(fp32_to_bf16_scalar_rne(f));
+}
+
+SG_INLINE __m256 bf16_round_f32_avx2(__m256 v) {
+    return bf16_to_fp32(fp32_to_bf16_rne(v));
+}
+
+// Fast exact-parity AVX2 exp(z) using Cody-Waite range reduction + degree-5 poly.
+// Clamped to [-87.3, 87.3] so ki + 127 stays in [1, 253] (always normal FP32, zero NaN/Inf).
+// Max relative error < 2e-7 (~1 ULP FP32, >10,000x finer than BF16).
+SG_INLINE __m256 exp_avx2(__m256 z) {
+    const __m256 lo = _mm256_set1_ps(-87.3f);
+    const __m256 hi = _mm256_set1_ps(87.3f);
+    z = _mm256_max_ps(lo, _mm256_min_ps(hi, z));
+    const __m256 kf = _mm256_round_ps(
+        _mm256_mul_ps(z, _mm256_set1_ps(1.44269504088896341f)),
+        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC
+    );
+    __m256 r = _mm256_fnmadd_ps(kf, _mm256_set1_ps(0.693359375f), z);
+    r = _mm256_fnmadd_ps(kf, _mm256_set1_ps(-2.12194440e-4f), r);
+    __m256 p = _mm256_set1_ps(0.008333334f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.041666668f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.16666667f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    const __m256i ki = _mm256_cvtps_epi32(kf);
+    const __m256 pow2 = _mm256_castsi256_ps(
+        _mm256_slli_epi32(_mm256_add_epi32(ki, _mm256_set1_epi32(127)), 23)
+    );
+    return _mm256_mul_ps(p, pow2);
+}
+
+SG_INLINE __m256 silu_mul_bf16_avx2(__m256 g_raw, __m256 u_raw) {
+    const __m256 gv = bf16_round_f32_avx2(g_raw);
+    const __m256 uv = bf16_round_f32_avx2(u_raw);
+    const __m256 neg_gv = _mm256_sub_ps(_mm256_setzero_ps(), gv);
+    const __m256 denom = _mm256_add_ps(_mm256_set1_ps(1.0f), exp_avx2(neg_gv));
+    const __m256 silu = _mm256_div_ps(gv, denom);
+    return bf16_round_f32_avx2(_mm256_mul_ps(silu, uv));
 }
 
 void cvt_bf16_row_to_fp32(const uint16_t* src, float* dst, int K) {
@@ -370,9 +410,260 @@ SG_INLINE void w4a16_dispatch_nr1(
     }
 }
 
+// Fused Gate + Up 8-row microkernel for decode (NT = 1..5):
+// Reads each x[r][k] ONCE for both Gate (w0/s0) and Up (w1/s1), then
+// immediately applies AVX2 BF16-rounded SiLU(gate) * up -> y_mid[r][0..7].
+// Register budget: 2*NT accumulators (<=10) + 2 weights + 1 bcast + 2 XMM <= 15 YMM (0 spills).
+template <int NT>
+__attribute__((noinline)) void w4a16_gate_up_silu_kernel(
+    const uint8_t* __restrict__ w_gate,
+    const uint16_t* __restrict__ s_gate,
+    const uint8_t* __restrict__ w_up,
+    const uint16_t* __restrict__ s_up,
+    int G,
+    const float* const* __restrict__ x,
+    float* const* __restrict__ y_mid
+) {
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m128i bias8 = _mm_set1_epi8(8);
+
+    const float* xp[NT];
+#pragma GCC unroll 5
+    for (int r = 0; r < NT; ++r) xp[r] = x[r];
+
+    alignas(32) float tot_g[NT][8];
+    alignas(32) float tot_u[NT][8];
+    for (int r = 0; r < NT; ++r) {
+        _mm256_store_ps(tot_g[r], _mm256_setzero_ps());
+        _mm256_store_ps(tot_u[r], _mm256_setzero_ps());
+    }
+
+    for (int g = 0; g < G; ++g) {
+        __m256 acc_g[NT], acc_u[NT];
+#pragma GCC unroll 5
+        for (int r = 0; r < NT; ++r) {
+            acc_g[r] = _mm256_setzero_ps();
+            acc_u[r] = _mm256_setzero_ps();
+        }
+        const uint8_t* wg = w_gate + size_t(g) * 512;
+        const uint8_t* wu = w_up + size_t(g) * 512;
+        if (g + 1 < G) {
+            _mm_prefetch(reinterpret_cast<const char*>(wg + 512), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(wu + 512), _MM_HINT_T0);
+        }
+        const int kg = g * 128;
+        for (int q = 0; q < 32; ++q) {
+            const int k0 = kg + q * 4;
+            if ((q & 3) == 0 && q + 4 < 32) {
+                _mm_prefetch(reinterpret_cast<const char*>(wg + (q + 4) * 16), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(wu + (q + 4) * 16), _MM_HINT_T0);
+            }
+            const __m128i rg = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wg + q * 16));
+            const __m128i ru = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wu + q * 16));
+
+            // Low nibbles: k0 + 0 and k0 + 2 (keeps live XMM count <= 2*NT+6 -> 0 spills!)
+            {
+                const __m128i lg = _mm_sub_epi8(_mm_and_si128(rg, mask0f), bias8);
+                const __m128i lu = _mm_sub_epi8(_mm_and_si128(ru, mask0f), bias8);
+                {
+                    const __m256 vg = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lg));
+                    const __m256 vu = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lu));
+#pragma GCC unroll 5
+                    for (int r = 0; r < NT; ++r) {
+                        const __m256 a = _mm256_broadcast_ss(xp[r] + k0 + 0);
+                        acc_g[r] = _mm256_fmadd_ps(vg, a, acc_g[r]);
+                        acc_u[r] = _mm256_fmadd_ps(vu, a, acc_u[r]);
+                    }
+                }
+                {
+                    const __m256 vg = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lg, 8)));
+                    const __m256 vu = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lu, 8)));
+#pragma GCC unroll 5
+                    for (int r = 0; r < NT; ++r) {
+                        const __m256 a = _mm256_broadcast_ss(xp[r] + k0 + 2);
+                        acc_g[r] = _mm256_fmadd_ps(vg, a, acc_g[r]);
+                        acc_u[r] = _mm256_fmadd_ps(vu, a, acc_u[r]);
+                    }
+                }
+            }
+            // High nibbles: k0 + 1 and k0 + 3
+            {
+                const __m128i hg = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(rg, 4), mask0f), bias8);
+                const __m128i hu = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(ru, 4), mask0f), bias8);
+                {
+                    const __m256 vg = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hg));
+                    const __m256 vu = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hu));
+#pragma GCC unroll 5
+                    for (int r = 0; r < NT; ++r) {
+                        const __m256 a = _mm256_broadcast_ss(xp[r] + k0 + 1);
+                        acc_g[r] = _mm256_fmadd_ps(vg, a, acc_g[r]);
+                        acc_u[r] = _mm256_fmadd_ps(vu, a, acc_u[r]);
+                    }
+                }
+                {
+                    const __m256 vg = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hg, 8)));
+                    const __m256 vu = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hu, 8)));
+#pragma GCC unroll 5
+                    for (int r = 0; r < NT; ++r) {
+                        const __m256 a = _mm256_broadcast_ss(xp[r] + k0 + 3);
+                        acc_g[r] = _mm256_fmadd_ps(vg, a, acc_g[r]);
+                        acc_u[r] = _mm256_fmadd_ps(vu, a, acc_u[r]);
+                    }
+                }
+            }
+        }
+        const __m256 sfg = bf16_to_fp32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s_gate + size_t(g) * 8)));
+        const __m256 sfu = bf16_to_fp32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s_up + size_t(g) * 8)));
+#pragma GCC unroll 5
+        for (int r = 0; r < NT; ++r) {
+            _mm256_store_ps(tot_g[r], _mm256_fmadd_ps(acc_g[r], sfg, _mm256_load_ps(tot_g[r])));
+            _mm256_store_ps(tot_u[r], _mm256_fmadd_ps(acc_u[r], sfu, _mm256_load_ps(tot_u[r])));
+        }
+    }
+
+#pragma GCC unroll 5
+    for (int r = 0; r < NT; ++r) {
+        const __m256 out = silu_mul_bf16_avx2(_mm256_load_ps(tot_g[r]), _mm256_load_ps(tot_u[r]));
+        _mm256_storeu_ps(y_mid[r], out);
+    }
+}
+
+SG_INLINE void w4a16_dispatch_gate_up_silu(
+    int nt,
+    const uint8_t* w_gate, const uint16_t* s_gate,
+    const uint8_t* w_up, const uint16_t* s_up,
+    int G, const float* const* x, float* const* y_mid
+) {
+    switch (nt) {
+        case 1: w4a16_gate_up_silu_kernel<1>(w_gate, s_gate, w_up, s_up, G, x, y_mid); break;
+        case 2: w4a16_gate_up_silu_kernel<2>(w_gate, s_gate, w_up, s_up, G, x, y_mid); break;
+        case 3: w4a16_gate_up_silu_kernel<3>(w_gate, s_gate, w_up, s_up, G, x, y_mid); break;
+        case 4: w4a16_gate_up_silu_kernel<4>(w_gate, s_gate, w_up, s_up, G, x, y_mid); break;
+        case 5: w4a16_gate_up_silu_kernel<5>(w_gate, s_gate, w_up, s_up, G, x, y_mid); break;
+        default: break;
+    }
+}
+
+// K-group L1d-tiled FMA microkernel for prefill (m_e >= 6):
+// Dequantizes 1 K-group (128 K-elements x 16 output rows = 8 KiB) into L1d ONCE,
+// then runs NR=2 x NT<=5 pure FMA strips across all m_e tokens at peak Zen-3 FP32 FMA rate
+// (7 loads / 10 FMAs per K-step, 0 bit-unpacking inside the token loop).
+// Preserves exact bit-for-bit per-group BF16 scaling order.
+template <int NT>
+SG_INLINE void fma_kgroup_nr2(
+    const float (* __restrict__ w_deq)[16],
+    __m256 sf0, __m256 sf1,
+    const float* const* __restrict__ x,
+    int kg,
+    float* const* __restrict__ y,
+    bool first_group
+) {
+    __m256 a0[NT], a1[NT];
+    const float* xp[NT];
+#pragma GCC unroll 5
+    for (int r = 0; r < NT; ++r) {
+        a0[r] = _mm256_setzero_ps();
+        a1[r] = _mm256_setzero_ps();
+        xp[r] = x[r] + kg;
+    }
+    for (int k = 0; k < 128; k += 2) {
+        const __m256 w0a = _mm256_load_ps(w_deq[k]);
+        const __m256 w1a = _mm256_load_ps(w_deq[k] + 8);
+#pragma GCC unroll 5
+        for (int r = 0; r < NT; ++r) {
+            const __m256 xv = _mm256_broadcast_ss(xp[r] + k);
+            a0[r] = _mm256_fmadd_ps(w0a, xv, a0[r]);
+            a1[r] = _mm256_fmadd_ps(w1a, xv, a1[r]);
+        }
+        const __m256 w0b = _mm256_load_ps(w_deq[k + 1]);
+        const __m256 w1b = _mm256_load_ps(w_deq[k + 1] + 8);
+#pragma GCC unroll 5
+        for (int r = 0; r < NT; ++r) {
+            const __m256 xv = _mm256_broadcast_ss(xp[r] + k + 1);
+            a0[r] = _mm256_fmadd_ps(w0b, xv, a0[r]);
+            a1[r] = _mm256_fmadd_ps(w1b, xv, a1[r]);
+        }
+    }
+    if (first_group) {
+#pragma GCC unroll 5
+        for (int r = 0; r < NT; ++r) {
+            _mm256_storeu_ps(y[r], _mm256_mul_ps(a0[r], sf0));
+            _mm256_storeu_ps(y[r] + 8, _mm256_mul_ps(a1[r], sf1));
+        }
+    } else {
+#pragma GCC unroll 5
+        for (int r = 0; r < NT; ++r) {
+            _mm256_storeu_ps(y[r], _mm256_fmadd_ps(a0[r], sf0, _mm256_loadu_ps(y[r])));
+            _mm256_storeu_ps(y[r] + 8, _mm256_fmadd_ps(a1[r], sf1, _mm256_loadu_ps(y[r] + 8)));
+        }
+    }
+}
+
+__attribute__((noinline)) void w4a16_band_gemm_tiled16(
+    const uint8_t* __restrict__ w_base,
+    const uint16_t* __restrict__ s_base,
+    int G,
+    const float* const* __restrict__ x_ptrs,
+    float* const* __restrict__ y_ptrs,
+    int m_e
+) {
+    const size_t w_rb_stride = size_t(G) * 512;
+    const size_t s_rb_stride = size_t(G) * 8;
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m128i bias8 = _mm_set1_epi8(8);
+
+    alignas(32) float w_deq[128][16];
+
+    for (int g = 0; g < G; ++g) {
+        const uint8_t* wp0 = w_base + size_t(g) * 512;
+        const uint8_t* wp1 = w_base + w_rb_stride + size_t(g) * 512;
+        if (g + 1 < G) {
+            _mm_prefetch(reinterpret_cast<const char*>(wp0 + 512), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(wp1 + 512), _MM_HINT_T0);
+        }
+        // Dequantize 128 x 16 INT4 weights ONCE into 8 KiB L1d tile.
+        for (int q = 0; q < 32; ++q) {
+            const int k0 = q * 4;
+            const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wp0 + q * 16));
+            const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wp1 + q * 16));
+            const __m128i l0 = _mm_sub_epi8(_mm_and_si128(r0, mask0f), bias8);
+            const __m128i h0 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(r0, 4), mask0f), bias8);
+            const __m128i l1 = _mm_sub_epi8(_mm_and_si128(r1, mask0f), bias8);
+            const __m128i h1 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(r1, 4), mask0f), bias8);
+
+            _mm256_store_ps(w_deq[k0 + 0],     _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(l0)));
+            _mm256_store_ps(w_deq[k0 + 0] + 8, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(l1)));
+            _mm256_store_ps(w_deq[k0 + 1],     _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(h0)));
+            _mm256_store_ps(w_deq[k0 + 1] + 8, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(h1)));
+            _mm256_store_ps(w_deq[k0 + 2],     _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(l0, 8))));
+            _mm256_store_ps(w_deq[k0 + 2] + 8, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(l1, 8))));
+            _mm256_store_ps(w_deq[k0 + 3],     _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(h0, 8))));
+            _mm256_store_ps(w_deq[k0 + 3] + 8, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(h1, 8))));
+        }
+
+        const __m256 sf0 = bf16_to_fp32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s_base + size_t(g) * 8)));
+        const __m256 sf1 = bf16_to_fp32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s_base + s_rb_stride + size_t(g) * 8)));
+        const int kg = g * 128;
+        const bool first = (g == 0);
+
+        int r0 = 0;
+        for (; r0 + 5 <= m_e; r0 += 5) {
+            fma_kgroup_nr2<5>(w_deq, sf0, sf1, x_ptrs + r0, kg, y_ptrs + r0, first);
+        }
+        const int rem = m_e - r0;
+        switch (rem) {
+            case 1: fma_kgroup_nr2<1>(w_deq, sf0, sf1, x_ptrs + r0, kg, y_ptrs + r0, first); break;
+            case 2: fma_kgroup_nr2<2>(w_deq, sf0, sf1, x_ptrs + r0, kg, y_ptrs + r0, first); break;
+            case 3: fma_kgroup_nr2<3>(w_deq, sf0, sf1, x_ptrs + r0, kg, y_ptrs + r0, first); break;
+            case 4: fma_kgroup_nr2<4>(w_deq, sf0, sf1, x_ptrs + r0, kg, y_ptrs + r0, first); break;
+            default: break;
+        }
+    }
+}
+
 // Compute a band of `rows_in_band` (8 or 16) output rows for arbitrary M_e pairs.
 // For M_e <= 5 on 16-row bands: NR=2 x NT=M_e (1 single pass, 0 spills).
-// For M_e >= 6: NR=1 x NT<=10 per 8-row block (10 FMAs per dequant, 0 spills).
+// For M_e >= 6 on 16-row bands: K-group L1d-tiled NR=2 x NT=5 (1 dequant per K-group, peak Zen-3 FMA).
 void w4a16_band_gemm(
     const uint8_t* w_base,
     const uint16_t* s_base,
@@ -382,25 +673,26 @@ void w4a16_band_gemm(
     float* const* y_ptrs,
     int m_e
 ) {
-    if (rows_in_band == 16 && m_e <= 5) {
-        w4a16_dispatch_nr2(m_e, w_base, s_base, G, x_ptrs, y_ptrs);
+    if (rows_in_band == 16) {
+        if (m_e <= 5) {
+            w4a16_dispatch_nr2(m_e, w_base, s_base, G, x_ptrs, y_ptrs);
+        } else {
+            w4a16_band_gemm_tiled16(w_base, s_base, G, x_ptrs, y_ptrs, m_e);
+        }
         return;
     }
-    const int n_rb = (rows_in_band == 16) ? 2 : 1;
     const size_t w_rb_stride = size_t(G) * 512;
     const size_t s_rb_stride = size_t(G) * 8;
     float* y_off[10];
-    for (int j = 0; j < n_rb; ++j) {
-        const uint8_t* wj = w_base + size_t(j) * w_rb_stride;
-        const uint16_t* sj = s_base + size_t(j) * s_rb_stride;
-        int r0 = 0;
-        while (r0 < m_e) {
-            const int nt = std::min(10, m_e - r0);
-            for (int r = 0; r < nt; ++r) y_off[r] = y_ptrs[r0 + r] + j * 8;
-            w4a16_dispatch_nr1(nt, wj, sj, G, x_ptrs + r0, y_off);
-            r0 += nt;
-        }
+    int r0 = 0;
+    while (r0 < m_e) {
+        const int nt = std::min(10, m_e - r0);
+        for (int r = 0; r < nt; ++r) y_off[r] = y_ptrs[r0 + r];
+        w4a16_dispatch_nr1(nt, w_base, s_base, G, x_ptrs + r0, y_off);
+        r0 += nt;
     }
+    (void)w_rb_stride;
+    (void)s_rb_stride;
 }
 
 // ------------------------------------------------------------------ Layer handle
@@ -440,6 +732,7 @@ struct alignas(64) PadU32 {
 
 constexpr int kMaxWorkers = 128;
 constexpr int kMaxGroups = 16;
+constexpr int kMaxPhysCcds = 64;
 
 struct ActiveExpertGroup {
     int local_expert;
@@ -452,12 +745,13 @@ struct ColdJob {
     const ColdStagingView* staging = nullptr;
     bool mul_in_gemm2 = true;
     bool mul_on_input = false;
+    bool phase0_done = false;
 
     int n_pairs = 0;
     int n_toks = 0;
     int n_groups = 0;
     int bands_p1 = 0;  // ceil(N / 16)
-    int bands_p2 = 0;  // ceil(K / 16)
+    int bands_p2 = 0;  // ceil(K / 32): 32 BF16 = 64B exact cache line (0 false sharing)
     int total_units_p1 = 0;
     int total_units_p2 = 0;
 
@@ -522,11 +816,15 @@ public:
         N_ = std::min(kMaxWorkers, int(cpus.size()));
         cpus_.assign(cpus.begin(), cpus.begin() + N_);
         phys_ccd_.resize(N_);
+        max_phys_ccd_ = 0;
         for (int w = 0; w < N_; ++w) {
-            phys_ccd_[w] = read_sysfs_int(
+            int pc = read_sysfs_int(
                 "/sys/devices/system/cpu/cpu" + std::to_string(cpus_[w]) + "/cache/index3/id",
                 cpus_[w] / 8
             );
+            if (pc < 0 || pc >= kMaxPhysCcds) pc = cpus_[w] % kMaxPhysCcds;
+            phys_ccd_[w] = pc;
+            if (pc > max_phys_ccd_) max_phys_ccd_ = pc;
         }
 
         // Pre-allocate job scratch for typical decode/prefill sizes.
@@ -686,42 +984,70 @@ public:
         job_.n_toks = int(n_toks);
         job_.n_groups = int(job_.groups.size());
         job_.bands_p1 = (N + 15) / 16;
-        job_.bands_p2 = (K + 15) / 16;
+        job_.bands_p2 = (K + 31) / 32;  // 32 BF16 = 64 bytes = 1 cache line (0 cross-CCD false sharing)
         job_.total_units_p1 = job_.n_groups * job_.bands_p1;
         job_.total_units_p2 = job_.n_groups * job_.bands_p2;
 
         // Ensure scratch buffers fit.
-        const size_t need_x = size_t(job_.mul_on_input ? running : int(n_toks)) * size_t(K);
+        const int n_x_rows = job_.mul_on_input ? running : int(n_toks);
+        const size_t need_x = size_t(n_x_rows) * size_t(K);
         if (job_.x_fp32.size() < need_x) job_.x_fp32.resize(need_x);
         const size_t need_mid = size_t(running) * size_t(N);
         if (job_.mid_fp32.size() < need_mid) job_.mid_fp32.resize(need_mid);
 
+        // Inline Phase-0 BF16->FP32 on dispatcher thread for small decode batches (<=8 rows):
+        // takes ~1-2 us inline and eliminates a full cross-CCD barrier per layer (48 barriers/step).
+        if (n_x_rows <= 8) {
+            for (int r = 0; r < n_x_rows; ++r) {
+                if (job_.mul_on_input) {
+                    const ColdPairMeta& m = job_.sorted_pairs[r];
+                    cvt_bf16_row_to_fp32_scaled(
+                        staging->cold_x + size_t(m.tok_compact) * size_t(K),
+                        job_.x_fp32.data() + size_t(r) * size_t(K),
+                        K,
+                        m.weight
+                    );
+                } else {
+                    cvt_bf16_row_to_fp32(
+                        staging->cold_x + size_t(r) * size_t(K),
+                        job_.x_fp32.data() + size_t(r) * size_t(K),
+                        K
+                    );
+                }
+            }
+            job_.phase0_done = true;
+        } else {
+            job_.phase0_done = false;
+        }
+
         // 2. Acquire stargate-cpu-lease cores for this layer call.
+        // Request all leased cores (BW | COMPUTE, want_per_ccd=0) consistently across
+        // decode & prefill: eliminates 28<->56 core futex-wake oscillation AND doubles
+        // AVX2 FMA throughput on C1 (M=4, m_e=3..4) and C4/C8 decode (m_e=2..8).
+        // When peers (e.g. tce) are busy, stargate-cpu-lease still arbitrates cleanly.
         scl_mask held{{0, 0}};
         bool lease_taken = false;
         if (lease_) {
-            // Decode (<=128 cold pairs): BW class (4 cores/CCD); prefill (>128): BW | COMPUTE (all cores).
-            // Threshold 128 keeps C1/C4/C8 decode steady in SCL_BW without per-layer demand flips.
-            const uint32_t demand = (running > 128) ? (SCL_BW | SCL_COMPUTE) : SCL_BW;
-            const uint32_t want_per_ccd = (running > 128) ? 0u : 4u;
-            held = scl_begin_step_peer_aware(lease_, lease_slot_, demand, want_per_ccd, "merlin-");
+            const uint32_t demand = SCL_BW | SCL_COMPUTE;
+            held = scl_begin_step_peer_aware(lease_, lease_slot_, demand, 0u, "merlin-");
             lease_taken = true;
         }
 
-        // Select active workers matching lease.
-        // For bandwidth-bound steps (avg pairs/expert <= 2), 4 cores/CCD (28 cores on 7 CCDs)
-        // saturates Zen-3 IF/DRAM bandwidth while keeping boost clocks high; for compute-heavy
-        // prefill steps (avg pairs/expert > 2), use all leased cores (up to 56).
-        const int avg_me = (job_.n_groups > 0) ? (running / job_.n_groups) : 1;
-        const bool bw_cap = (avg_me <= 2);
+        // Select active workers matching lease (stack arrays: 0 heap allocations on hot path).
         n_active_ = 0;
-        std::map<int, int> ccd_count;
+        const int n_ccd_slots = max_phys_ccd_ + 1;
+        int ccd_count[kMaxPhysCcds];
+        int pc_to_gid[kMaxPhysCcds];
+        for (int c = 0; c < n_ccd_slots; ++c) {
+            ccd_count[c] = 0;
+            pc_to_gid[c] = -1;
+        }
         for (int w = 0; w < N_; ++w) {
             bool ok = true;
             if (lease_taken) ok = scl_mask_has(held.w, cpus_[w]) != 0;
-            if (ok && bw_cap && ccd_count[phys_ccd_[w]] >= 4) ok = false;
+            const int pc = phys_ccd_[w];
             if (ok) {
-                ccd_count[phys_ccd_[w]]++;
+                ccd_count[pc]++;
                 active_rank_[w] = n_active_++;
             } else {
                 active_rank_[w] = -1;
@@ -742,28 +1068,26 @@ public:
             }
         }
 
-        // Setup 2-level CCD barrier geometry for the active set.
-        std::map<int, int> dense_ccd;
+        // Setup 2-level CCD barrier geometry for the active set (stack array, 0 heap allocs).
         for (int g = 0; g < kMaxGroups; ++g) {
             grp_n_[g] = 0;
             grp_ctr_[g].v.store(0, std::memory_order_relaxed);
         }
+        int num_dense_ccds = 0;
         for (int w = 0; w < N_; ++w) {
             if (active_rank_[w] < 0) continue;
-            int pc = phys_ccd_[w];
-            auto it = dense_ccd.find(pc);
-            int gid;
-            if (it == dense_ccd.end()) {
-                gid = int(dense_ccd.size());
+            const int pc = phys_ccd_[w];
+            int gid = pc_to_gid[pc];
+            if (gid < 0) {
+                gid = num_dense_ccds;
                 if (gid >= kMaxGroups) gid = kMaxGroups - 1;
-                dense_ccd[pc] = gid;
-            } else {
-                gid = it->second;
+                else num_dense_ccds++;
+                pc_to_gid[pc] = gid;
             }
             grp_of_[w] = gid;
             grp_n_[gid]++;
         }
-        ngroups_ = std::max(1, int(dense_ccd.size()));
+        ngroups_ = std::max(1, num_dense_ccds);
         glob_ctr_.v.store(0, std::memory_order_relaxed);
 
         // Reset completion counters and barrier sequence (zero per-unit atomics!).
@@ -878,13 +1202,13 @@ private:
         for (;;) {
             if (wk.seq.load(std::memory_order_acquire) != seen || stop_.load(std::memory_order_relaxed)) return;
             const uint64_t dt = now_ns() - t0;
-            if (dt < 200000ull) {  // 200 us spin between consecutive layers
+            if (dt < 500000ull) {  // 500 us spin between consecutive layers
                 _mm_pause();
-            } else if (dt < 2000000ull) {  // 2 ms MONITORX/MWAITX
+            } else if (dt < 25000000ull) {  // 25 ms MONITORX/MWAITX covers inter-step gap & PLE gathers (<0.5 us wake)
                 if (g_has_mwaitx) {
                     monitorx(&wk.seq);
                     if (wk.seq.load(std::memory_order_acquire) != seen) return;
-                    mwaitx(20000);
+                    mwaitx(40000);
                 } else {
                     _mm_pause();
                 }
@@ -910,30 +1234,31 @@ private:
         const int nb_k = K / 8;
         const int stride = n_active_;
 
-        // ---- Phase 0: BF16 -> FP32 input conversion (zero-atomic cyclic stride)
-        const int n_x_rows = job_.mul_on_input ? job_.n_pairs : job_.n_toks;
-        for (int r = my_rank; r < n_x_rows; r += stride) {
-            if (job_.mul_on_input) {
-                const ColdPairMeta& m = job_.sorted_pairs[r];
-                cvt_bf16_row_to_fp32_scaled(
-                    S.cold_x + size_t(m.tok_compact) * size_t(K),
-                    job_.x_fp32.data() + size_t(r) * size_t(K),
-                    K,
-                    m.weight
-                );
-            } else {
-                cvt_bf16_row_to_fp32(
-                    S.cold_x + size_t(r) * size_t(K),
-                    job_.x_fp32.data() + size_t(r) * size_t(K),
-                    K
-                );
+        // ---- Phase 0: BF16 -> FP32 input conversion (skipped when inlined for small M <= 8)
+        uint32_t bar_step = 0;
+        if (!job_.phase0_done) {
+            const int n_x_rows = job_.mul_on_input ? job_.n_pairs : job_.n_toks;
+            for (int r = my_rank; r < n_x_rows; r += stride) {
+                if (job_.mul_on_input) {
+                    const ColdPairMeta& m = job_.sorted_pairs[r];
+                    cvt_bf16_row_to_fp32_scaled(
+                        S.cold_x + size_t(m.tok_compact) * size_t(K),
+                        job_.x_fp32.data() + size_t(r) * size_t(K),
+                        K,
+                        m.weight
+                    );
+                } else {
+                    cvt_bf16_row_to_fp32(
+                        S.cold_x + size_t(r) * size_t(K),
+                        job_.x_fp32.data() + size_t(r) * size_t(K),
+                        K
+                    );
+                }
             }
+            barrier(w, release_base_ + (++bar_step));
         }
-        barrier(w, release_base_ + 1);
 
-        // ---- Phase 1: Gate + Up GEMM1 + BF16-rounded SiLU-and-mul -> mid_fp32
-        // Zero-atomic cyclic striding distributes every expert's bands evenly across
-        // all active workers regardless of Zipf skew, eliminating cross-CCD lock xadd.
+        // ---- Phase 1: Gate + Up GEMM1 + AVX2 BF16-rounded SiLU-and-mul -> mid_fp32
         const int bands_p1 = job_.bands_p1;
         const int total_p1 = job_.total_units_p1;
         const size_t w1_rb_stride = size_t(G1) * 512;
@@ -969,42 +1294,61 @@ private:
                 } else {
                     x_ptrs[i] = job_.x_fp32.data() + size_t(job_.sorted_pairs[p0 + i].tok_compact) * size_t(K);
                 }
-                g_ptrs[i] = g_buf.data() + size_t(i) * 16;
-                u_ptrs[i] = u_buf.data() + size_t(i) * 16;
             }
 
             const uint8_t* we = L.w13_ptr + size_t(e) * L.w13_expert_bytes;
             const uint16_t* se = L.s13_ptr + size_t(e) * L.s13_expert_elems;
 
-            // Gate slice [nb0 .. nb0 + rows/8)
-            w4a16_band_gemm(
-                we + size_t(nb0) * w1_rb_stride,
-                se + size_t(nb0) * s1_rb_stride,
-                G1, rows, x_ptrs.data(), g_ptrs.data(), m_e
-            );
-            // Up slice [nb_n + nb0 .. nb_n + nb0 + rows/8)
-            w4a16_band_gemm(
-                we + size_t(nb_n + nb0) * w1_rb_stride,
-                se + size_t(nb_n + nb0) * s1_rb_stride,
-                G1, rows, x_ptrs.data(), u_ptrs.data(), m_e
-            );
-
-            // BF16-rounded gate & up -> SiLU(gate) * up -> BF16-rounded mid_fp32
-            for (int i = 0; i < m_e; ++i) {
-                float* dst = job_.mid_fp32.data() + size_t(p0 + i) * size_t(N) + col0;
-                const float* gp = g_ptrs[i];
-                const float* up = u_ptrs[i];
-                for (int c = 0; c < rows; ++c) {
-                    const float gv = bf16_round_f32(gp[c]);
-                    const float uv = bf16_round_f32(up[c]);
-                    const float silu = gv / (1.0f + std::exp(-gv));
-                    dst[c] = bf16_round_f32(silu * uv);
+            if (m_e <= 5) {
+                // Decode fast path: fused Gate+Up+AVX2-SiLU reads x ONCE per 8-row block.
+                const int n_rb = rows / 8;
+                for (int j = 0; j < n_rb; ++j) {
+                    const int nb = nb0 + j;
+                    for (int i = 0; i < m_e; ++i) {
+                        g_ptrs[i] = job_.mid_fp32.data() + size_t(p0 + i) * size_t(N) + col0 + j * 8;
+                    }
+                    w4a16_dispatch_gate_up_silu(
+                        m_e,
+                        we + size_t(nb) * w1_rb_stride,
+                        se + size_t(nb) * s1_rb_stride,
+                        we + size_t(nb_n + nb) * w1_rb_stride,
+                        se + size_t(nb_n + nb) * s1_rb_stride,
+                        G1,
+                        x_ptrs.data(),
+                        g_ptrs.data()
+                    );
+                }
+            } else {
+                for (int i = 0; i < m_e; ++i) {
+                    g_ptrs[i] = g_buf.data() + size_t(i) * 16;
+                    u_ptrs[i] = u_buf.data() + size_t(i) * 16;
+                }
+                w4a16_band_gemm(
+                    we + size_t(nb0) * w1_rb_stride,
+                    se + size_t(nb0) * s1_rb_stride,
+                    G1, rows, x_ptrs.data(), g_ptrs.data(), m_e
+                );
+                w4a16_band_gemm(
+                    we + size_t(nb_n + nb0) * w1_rb_stride,
+                    se + size_t(nb_n + nb0) * s1_rb_stride,
+                    G1, rows, x_ptrs.data(), u_ptrs.data(), m_e
+                );
+                // Vectorized AVX2 BF16-rounded SiLU(gate) * up -> mid_fp32
+                for (int i = 0; i < m_e; ++i) {
+                    float* dst = job_.mid_fp32.data() + size_t(p0 + i) * size_t(N) + col0;
+                    const float* gp = g_ptrs[i];
+                    const float* up = u_ptrs[i];
+                    _mm256_storeu_ps(dst, silu_mul_bf16_avx2(_mm256_loadu_ps(gp), _mm256_loadu_ps(up)));
+                    if (rows == 16) {
+                        _mm256_storeu_ps(dst + 8, silu_mul_bf16_avx2(_mm256_loadu_ps(gp + 8), _mm256_loadu_ps(up + 8)));
+                    }
                 }
             }
         }
-        barrier(w, release_base_ + 2);
+        barrier(w, release_base_ + (++bar_step));
 
         // ---- Phase 2: Down GEMM2 + topk_weight scaling + BF16 RNE store -> staging->cold_out
+        // Each band covers 32 output rows = 64 bytes (exact 1 cache line) to prevent cross-CCD false sharing.
         const int bands_p2 = job_.bands_p2;
         const int total_p2 = job_.total_units_p2;
         const size_t w2_rb_stride = size_t(G2) * 512;
@@ -1019,9 +1363,8 @@ private:
             const int p0 = grp.pair_start;
             const int m_e = grp.pair_count;
 
-            const int nb0 = b * 2;
-            const int rows = std::min(16, (nb_k - nb0) * 8);
-            const int col0 = nb0 * 8;
+            const int nb0_base = b * 4;
+            const int total_rows = std::min(32, (nb_k - nb0_base) * 8);
 
             if (int(x_ptrs.size()) < m_e || int(u_ptrs.size()) < m_e) {
                 x_ptrs.resize(m_e);
@@ -1038,31 +1381,37 @@ private:
             const uint8_t* we = L.w2_ptr + size_t(e) * L.w2_expert_bytes;
             const uint16_t* se = L.s2_ptr + size_t(e) * L.s2_expert_elems;
 
-            w4a16_band_gemm(
-                we + size_t(nb0) * w2_rb_stride,
-                se + size_t(nb0) * s2_rb_stride,
-                G2, rows, x_ptrs.data(), g_ptrs.data(), m_e
-            );
+            for (int half = 0; half < total_rows; half += 16) {
+                const int rows = std::min(16, total_rows - half);
+                const int nb0 = nb0_base + (half / 8);
+                const int col0 = nb0 * 8;
 
-            for (int i = 0; i < m_e; ++i) {
-                const ColdPairMeta& m = job_.sorted_pairs[p0 + i];
-                const int orig_p = orig_idx_[p0 + i];
-                uint16_t* dst = S.cold_out + size_t(orig_p) * size_t(K) + col0;
-                const float* yp = g_ptrs[i];
-                if (do_mul_w) {
-                    const __m256 wv = _mm256_set1_ps(m.weight);
-                    const __m256 v0 = _mm256_mul_ps(_mm256_loadu_ps(yp), wv);
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), fp32_to_bf16_rne(v0));
-                    if (rows == 16) {
-                        const __m256 v1 = _mm256_mul_ps(_mm256_loadu_ps(yp + 8), wv);
-                        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 8), fp32_to_bf16_rne(v1));
-                    }
-                } else {
-                    const __m256 v0 = _mm256_loadu_ps(yp);
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), fp32_to_bf16_rne(v0));
-                    if (rows == 16) {
-                        const __m256 v1 = _mm256_loadu_ps(yp + 8);
-                        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 8), fp32_to_bf16_rne(v1));
+                w4a16_band_gemm(
+                    we + size_t(nb0) * w2_rb_stride,
+                    se + size_t(nb0) * s2_rb_stride,
+                    G2, rows, x_ptrs.data(), g_ptrs.data(), m_e
+                );
+
+                for (int i = 0; i < m_e; ++i) {
+                    const ColdPairMeta& m = job_.sorted_pairs[p0 + i];
+                    const int orig_p = orig_idx_[p0 + i];
+                    uint16_t* dst = S.cold_out + size_t(orig_p) * size_t(K) + col0;
+                    const float* yp = g_ptrs[i];
+                    if (do_mul_w) {
+                        const __m256 wv = _mm256_set1_ps(m.weight);
+                        const __m256 v0 = _mm256_mul_ps(_mm256_loadu_ps(yp), wv);
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), fp32_to_bf16_rne(v0));
+                        if (rows == 16) {
+                            const __m256 v1 = _mm256_mul_ps(_mm256_loadu_ps(yp + 8), wv);
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 8), fp32_to_bf16_rne(v1));
+                        }
+                    } else {
+                        const __m256 v0 = _mm256_loadu_ps(yp);
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), fp32_to_bf16_rne(v0));
+                        if (rows == 16) {
+                            const __m256 v1 = _mm256_loadu_ps(yp + 8);
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 8), fp32_to_bf16_rne(v1));
+                        }
                     }
                 }
             }
@@ -1104,6 +1453,7 @@ private:
     int rank_ = 0;
     int world_size_ = 1;
     int N_ = 0;
+    int max_phys_ccd_ = 0;
     std::vector<int> cpus_;
     std::vector<int> phys_ccd_;
     std::vector<std::thread> threads_;
@@ -1430,9 +1780,233 @@ void py_reset_stats() {
     ColdWorkerPool::instance().reset_stats();
 }
 
+// ------------------------------------------------------------------ GPU-polled pinned-memory doorbell watcher
+// Dedicated host-CCD watcher thread: eliminates 48x/step cudaLaunchHostFunc driver
+// overhead (~15-35 us/layer -> <2 us/layer). Runs on host cores (0..7) so it never
+// contends with the 56 leased compute workers (8..63).
+struct DoorbellWatcher {
+    ColdDoorbell* db = nullptr;
+    const ColdStagingView* view = nullptr;
+    std::atomic<bool> stop{false};
+    std::thread thread;
+};
+
+std::mutex g_doorbell_mu;
+std::map<uint64_t, std::unique_ptr<DoorbellWatcher>> g_doorbells;
+
+void doorbell_watcher_loop(DoorbellWatcher* w) {
+    // Pin to host CCD 0 (cores 0..7) if system has >=16 CPUs so we never touch worker cores 8..63.
+    const int ncpu = int(sysconf(_SC_NPROCESSORS_ONLN));
+    if (ncpu >= 16) {
+        cpu_set_t s;
+        CPU_ZERO(&s);
+        for (int c = 0; c < 8; ++c) CPU_SET(c, &s);
+        pthread_setaffinity_np(pthread_self(), sizeof(s), &s);
+    }
+    ColdDoorbell* db = w->db;
+    const ColdStagingView* view = w->view;
+    uint64_t seen = __atomic_load_n(&db->req_seq, __ATOMIC_ACQUIRE);
+    uint64_t idle_t0 = now_ns();
+    while (!w->stop.load(std::memory_order_acquire)) {
+        const uint64_t req = __atomic_load_n(&db->req_seq, __ATOMIC_ACQUIRE);
+        if (req != seen) {
+            const uint64_t lptr = __atomic_load_n(&db->layer_ptr, __ATOMIC_RELAXED);
+            if (lptr != 0 && view && view->header) {
+                const auto* layer = reinterpret_cast<const CpuColdLayer*>(lptr);
+                ColdWorkerPool::instance().execute(layer, view);
+            }
+            __atomic_store_n(&db->ack_seq, req, __ATOMIC_RELEASE);
+            seen = req;
+            idle_t0 = now_ns();
+            continue;
+        }
+        const uint64_t idle_ns = now_ns() - idle_t0;
+        if (idle_ns < 5000000ull) {  // 5 ms active spin between consecutive layers/steps
+            _mm_pause();
+        } else if (idle_ns < 50000000ull) {  // 50 ms MONITORX/MWAITX low-power watch
+            if (g_has_mwaitx) {
+                monitorx(const_cast<const uint64_t*>(reinterpret_cast<const volatile uint64_t*>(&db->req_seq)));
+                if (__atomic_load_n(&db->req_seq, __ATOMIC_ACQUIRE) != seen) continue;
+                mwaitx(40000);
+            } else {
+                _mm_pause();
+            }
+        } else {
+            struct timespec ts{0, 50000};  // 50 us polite sleep when truly idle (~0% CPU)
+            nanosleep(&ts, nullptr);
+        }
+    }
+}
+
+void py_start_doorbell(int64_t h_doorbell_ptr, int64_t h_view_ptr) {
+    TORCH_CHECK(h_doorbell_ptr != 0 && h_view_ptr != 0, "start_doorbell: null pointer");
+    ColdWorkerPool::instance().ensure_initialized();
+    std::lock_guard<std::mutex> lk(g_doorbell_mu);
+    const uint64_t key = static_cast<uint64_t>(h_doorbell_ptr);
+    if (g_doorbells.count(key)) return;
+    auto w = std::make_unique<DoorbellWatcher>();
+    w->db = reinterpret_cast<ColdDoorbell*>(h_doorbell_ptr);
+    w->view = reinterpret_cast<const ColdStagingView*>(h_view_ptr);
+    w->thread = std::thread(doorbell_watcher_loop, w.get());
+    g_doorbells.emplace(key, std::move(w));
+}
+
+void py_stop_doorbell(int64_t h_doorbell_ptr) {
+    std::unique_ptr<DoorbellWatcher> w;
+    {
+        std::lock_guard<std::mutex> lk(g_doorbell_mu);
+        auto it = g_doorbells.find(static_cast<uint64_t>(h_doorbell_ptr));
+        if (it == g_doorbells.end()) return;
+        w = std::move(it->second);
+        g_doorbells.erase(it);
+    }
+    if (w) {
+        w->stop.store(true, std::memory_order_release);
+        if (w->thread.joinable()) w->thread.join();
+    }
+}
+
+// Fast AVX2 non-temporal copy (32-byte aligned dst) avoiding L3 cache pollution.
+static void nt_memcpy_bytes(uint8_t* dst, const uint8_t* src, size_t nbytes) {
+    if ((reinterpret_cast<uintptr_t>(dst) & 31u) != 0 || nbytes < 256) {
+        std::memcpy(dst, src, nbytes);
+        return;
+    }
+    size_t i = 0;
+    for (; i + 128 <= nbytes; i += 128) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 32));
+        const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 64));
+        const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 96));
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i), v0);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 32), v1);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 64), v2);
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 96), v3);
+    }
+    if (i < nbytes) {
+        std::memcpy(dst + i, src + i, nbytes - i);
+    }
+}
+
+// Persistent 4-thread host-CCD gather pool (runs on cores 0..7 so it never contends
+// with the 56 leased compute workers on cores 8..63).
+class HostGatherPool {
+public:
+    static HostGatherPool& instance() {
+        static HostGatherPool p;
+        return p;
+    }
+
+    void gather(
+        const uint8_t* src13, const uint8_t* src2,
+        uint8_t* dst13, uint8_t* dst2,
+        size_t b13, size_t b2,
+        const int64_t* ids, size_t B
+    ) {
+        if (B < 8) {
+            for (size_t i = 0; i < B; ++i) {
+                const size_t e = size_t(ids[i]);
+                nt_memcpy_bytes(dst13 + i * b13, src13 + e * b13, b13);
+                nt_memcpy_bytes(dst2 + i * b2, src2 + e * b2, b2);
+            }
+            _mm_sfence();
+            return;
+        }
+        ensure_started();
+        std::lock_guard<std::mutex> lk(mu_);
+        src13_ = src13; src2_ = src2;
+        dst13_ = dst13; dst2_ = dst2;
+        b13_ = b13; b2_ = b2;
+        ids_ = ids; B_ = B;
+        done_.store(0, std::memory_order_relaxed);
+        gen_.fetch_add(1, std::memory_order_release);
+        // Caller acts as worker 0; 3 helper threads handle workers 1..3.
+        run_slice(0);
+        while (done_.load(std::memory_order_acquire) < kHelpers) {
+            _mm_pause();
+        }
+        _mm_sfence();
+    }
+
+    ~HostGatherPool() {
+        stop_.store(true, std::memory_order_release);
+        gen_.fetch_add(1, std::memory_order_release);
+        for (auto& t : threads_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+private:
+    static constexpr int kHelpers = 3;  // 4 total threads (caller + 3 helpers) on host CCD 0
+
+    void ensure_started() {
+        if (started_.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(init_mu_);
+        if (started_.load(std::memory_order_relaxed)) return;
+        for (int h = 0; h < kHelpers; ++h) {
+            threads_.emplace_back([this, h] {
+                const int ncpu = int(sysconf(_SC_NPROCESSORS_ONLN));
+                if (ncpu >= 16) {
+                    cpu_set_t s;
+                    CPU_ZERO(&s);
+                    for (int c = 0; c < 8; ++c) CPU_SET(c, &s);
+                    pthread_setaffinity_np(pthread_self(), sizeof(s), &s);
+                }
+                uint64_t seen = 0;
+                uint64_t idle_t0 = now_ns();
+                while (!stop_.load(std::memory_order_acquire)) {
+                    const uint64_t g = gen_.load(std::memory_order_acquire);
+                    if (g != seen) {
+                        seen = g;
+                        if (stop_.load(std::memory_order_acquire)) break;
+                        run_slice(h + 1);
+                        _mm_sfence();
+                        done_.fetch_add(1, std::memory_order_release);
+                        idle_t0 = now_ns();
+                    } else if (now_ns() - idle_t0 < 2000000ull) {
+                        _mm_pause();
+                    } else {
+                        struct timespec ts{0, 50000};
+                        nanosleep(&ts, nullptr);
+                    }
+                }
+            });
+        }
+        started_.store(true, std::memory_order_release);
+    }
+
+    void run_slice(int tid) {
+        constexpr int kTotal = kHelpers + 1;
+        const size_t lo = (B_ * size_t(tid)) / size_t(kTotal);
+        const size_t hi = (B_ * size_t(tid + 1)) / size_t(kTotal);
+        for (size_t i = lo; i < hi; ++i) {
+            const size_t e = size_t(ids_[i]);
+            nt_memcpy_bytes(dst13_ + i * b13_, src13_ + e * b13_, b13_);
+            nt_memcpy_bytes(dst2_ + i * b2_, src2_ + e * b2_, b2_);
+        }
+    }
+
+    std::mutex init_mu_;
+    std::mutex mu_;
+    std::atomic<bool> started_{false};
+    std::atomic<bool> stop_{false};
+    std::atomic<uint64_t> gen_{0};
+    std::atomic<int> done_{0};
+    std::vector<std::thread> threads_;
+    const uint8_t* src13_ = nullptr;
+    const uint8_t* src2_ = nullptr;
+    uint8_t* dst13_ = nullptr;
+    uint8_t* dst2_ = nullptr;
+    size_t b13_ = 0;
+    size_t b2_ = 0;
+    const int64_t* ids_ = nullptr;
+    size_t B_ = 0;
+};
+
 // Fast C++ gather of B selected experts from hugepage Zen-3 host bank into
-// contiguous pinned staging tensors (releases GIL; single-thread memcpy ~20-25 GB/s
-// so it runs on the host core without touching the 56 leased compute workers).
+// contiguous pinned staging tensors (releases GIL; 4 host-CCD threads with AVX2
+// non-temporal streaming stores so it runs at ~60-80 GB/s without L3 pollution
+// or contending with the 56 leased compute workers).
 void py_gather_experts_to_pinned(
     int64_t handle,
     const std::vector<int64_t>& local_ids,
@@ -1444,6 +2018,7 @@ void py_gather_experts_to_pinned(
     TORCH_CHECK(dst_w13_u8.device().is_cpu() && dst_w13_u8.dtype() == torch::kUInt8 && dst_w13_u8.is_contiguous());
     TORCH_CHECK(dst_w2_u8.device().is_cpu() && dst_w2_u8.dtype() == torch::kUInt8 && dst_w2_u8.is_contiguous());
     const size_t B = local_ids.size();
+    if (B == 0) return;
     TORCH_CHECK(dst_w13_u8.numel() >= int64_t(B * L->w13_expert_bytes), "dst_w13_u8 too small");
     TORCH_CHECK(dst_w2_u8.numel() >= int64_t(B * L->w2_expert_bytes), "dst_w2_u8 too small");
     uint8_t* dst13 = dst_w13_u8.data_ptr<uint8_t>();
@@ -1457,11 +2032,7 @@ void py_gather_experts_to_pinned(
         TORCH_CHECK(local_ids[i] >= 0 && local_ids[i] < E, "local_id out of range");
     }
     py::gil_scoped_release release;
-    for (size_t i = 0; i < B; ++i) {
-        const size_t e = size_t(local_ids[i]);
-        std::memcpy(dst13 + i * b13, src13 + e * b13, b13);
-        std::memcpy(dst2 + i * b2, src2 + e * b2, b2);
-    }
+    HostGatherPool::instance().gather(src13, src2, dst13, dst2, b13, b2, local_ids.data(), B);
 }
 
 }  // namespace stargate::cold
@@ -1477,6 +2048,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Unpack selected local experts from Zen-3 layout back to N-first int32 for GPU Marlin repack");
     m.def("exec_fn_ptr", &stargate::cold::py_exec_fn_ptr,
           "Return C ABI ColdExecFn pointer for cudaLaunchHostFunc");
+    m.def("start_doorbell", &stargate::cold::py_start_doorbell,
+          "Start persistent host-CCD pinned-memory doorbell watcher for a ColdStaging");
+    m.def("stop_doorbell", &stargate::cold::py_stop_doorbell,
+          "Stop pinned-memory doorbell watcher before destroying ColdStaging");
     m.def("forward_cpu_direct", &stargate::cold::py_forward_cpu_direct,
           "Direct CPU-only W4A16 cold MoE forward (unit tests and microbenchmarks)");
     m.def("pool_stats", &stargate::cold::py_pool_stats,

@@ -48,6 +48,8 @@ logger = logging.getLogger("vllm.stargate.cold_stream")
 ENV_STREAM_LOAD = "STARGATE_COLD_EXPERTS_STREAM_LOAD"
 ENV_CPU_COLD = "STARGATE_CPU_COLD_EXPERTS"
 ENV_HOST_COLD_SCALES = "STARGATE_HOST_COLD_SCALES"
+ENV_MTP_COLD = "STARGATE_MTP_COLD_EXPERTS"
+ENV_MTP_HOT_FRAC = "STARGATE_MTP_HOT_FRAC"
 
 _SETTINGS_CACHE: dict[tuple[str, str, str], P.Settings | None] = {}
 
@@ -74,6 +76,23 @@ def host_cold_scales_enabled(environ: dict[str, str] | None = None) -> bool:
     full per-layer Marlin scale masters in pinned host RAM and keep only hot
     expert scales on GPU (~1.6 GiB VRAM saved on TP=1 Flash-Next)."""
     return _flag(ENV_HOST_COLD_SCALES, environ=environ, default=False)
+
+
+def mtp_cold_enabled(environ: dict[str, str] | None = None) -> bool:
+    """Opt-in: offload MTP drafter routed MoE experts through Stage-2 Zen-3 CPU
+    bank + adaptive hot cache (~0.91 GiB VRAM saved on TP=1 Flash-Next at 25% hot)."""
+    return _flag(ENV_MTP_COLD, environ=environ, default=False)
+
+
+def mtp_hot_frac(environ: dict[str, str] | None = None) -> float:
+    env = os.environ if environ is None else environ
+    raw = (env.get(ENV_MTP_HOT_FRAC, "") or "").strip()
+    if not raw:
+        return 0.25
+    val = float(raw)
+    if not (0.0 <= val <= 1.0):
+        raise ValueError(f"{ENV_MTP_HOT_FRAC} must be in [0, 1] (got {raw!r})")
+    return val
 
 
 def _cached_settings(environ: dict[str, str] | None = None) -> P.Settings | None:
@@ -106,13 +125,17 @@ def cold_stream_weight_device(
     layer, or ``(None, None)`` to preserve stock allocation."""
     if not layer_name or not stream_load_enabled(environ):
         return None, None
-    if _is_mtp_name(layer_name):
-        return None, None
     st = _cached_settings(environ)
     if st is None:
         return None, None
     layer_idx = CE._layer_index(layer_name)
-    if layer_idx is None or layer_idx not in st.layers:
+    if layer_idx is None:
+        return None, None
+    if _is_mtp_name(layer_name):
+        if not mtp_cold_enabled(environ):
+            return None, None
+        return torch.device("cpu"), layer_idx
+    if layer_idx not in st.layers:
         return None, None
     return torch.device("cpu"), layer_idx
 
@@ -124,6 +147,9 @@ class StreamState:
     num_experts: int
     use_cpu: bool
     host_cold_scales: bool = False
+    is_mtp: bool = False
+    hot_frac_override: float | None = None
+    checkpoint_dir: str | None = None
     done: list[CE.ColdSplit] = field(default_factory=list)
     cpu_layers: int = 0
     uva_layers: int = 0
@@ -137,7 +163,8 @@ def prepare_stream_state(
     """Validate cold-expert profile once before per-module post-load processing."""
     if not stream_load_enabled(environ):
         return None
-    if "MTP" in type(model).__name__:
+    is_mtp = "MTP" in type(model).__name__
+    if is_mtp and not mtp_cold_enabled(environ):
         return None
     st = P.settings_from_env(environ)
     if st is None:
@@ -158,6 +185,9 @@ def prepare_stream_state(
         num_experts=int(st.profile["num_experts"]),
         use_cpu=cpu_cold_enabled(environ),
         host_cold_scales=host_cold_scales_enabled(environ),
+        is_mtp=is_mtp,
+        hot_frac_override=mtp_hot_frac(environ) if is_mtp else None,
+        checkpoint_dir=checkpoint_dir,
     )
 
 
@@ -271,11 +301,21 @@ def _process_stage2_cpu_layer(
             f"cold experts (stream): {name} expert map has {len(local_of)} entries, not {global_experts}"
         )
 
+    ranking = state.settings.profile["ranking"].get(str(layer_idx))
+    if ranking is None:
+        # MTP layers (e.g. layer 48) are outside backbone profile rankings; seed neutrally
+        # and let adaptive hot-set promotion warm the active drafter experts.
+        ranking = list(range(global_experts))
+    hot_frac = (
+        state.hot_frac_override
+        if state.hot_frac_override is not None
+        else state.settings.hot_frac
+    )
     plan = P.plan_layer(
         layer_idx,
-        state.settings.profile["ranking"][str(layer_idx)],
+        ranking,
         local_of,
-        state.settings.hot_frac,
+        hot_frac,
     )
     if plan.n_local != w13_cpu.shape[0]:
         raise RuntimeError(
@@ -470,12 +510,12 @@ def process_and_split_module(
 
     layer_idx = getattr(module, "_stargate_cold_stream_layer", None)
     if layer_idx is None:
-        if _is_mtp_name(name):
+        if _is_mtp_name(name) and not state.is_mtp:
             return False
         layer_idx = CE._layer_index(name)
-        if layer_idx is None or layer_idx not in state.wanted:
+        if layer_idx is None:
             return False
-    if layer_idx not in state.wanted:
+    if not state.is_mtp and layer_idx not in state.wanted:
         return False
 
     G = _validate_module_for_split(name, module, own, state.num_experts)
@@ -520,14 +560,22 @@ def process_and_split_module(
                     f"cold experts (stream): {name} does not run the Marlin MoE kernel"
                 )
             own_after = dict(module.named_parameters(recurse=False))
+            ranking = state.settings.profile["ranking"].get(str(layer_idx))
+            if ranking is None:
+                ranking = list(range(G))
+            hot_frac = (
+                state.hot_frac_override
+                if state.hot_frac_override is not None
+                else state.settings.hot_frac
+            )
             split = CE.split_layer(
                 name,
                 layer_idx,
                 own_after,
                 getattr(module, "expert_map", None),
                 G,
-                state.settings.profile["ranking"][str(layer_idx)],
-                state.settings.hot_frac,
+                ranking,
+                hot_frac,
             )
             # Re-sync modular kernel aliases onto the rebound Parameter data.
             if hasattr(module, "w13_weight"):
@@ -572,13 +620,42 @@ def finalize_stream_state(
         if state.cpu_layers
         else f"UVA={state.uva_layers}"
     )
+    eff_hot_frac = (
+        state.hot_frac_override
+        if state.hot_frac_override is not None
+        else state.settings.hot_frac
+    )
     logger.info(
-        "cold experts (stream, %s, host_cold_scales=%s): %s; %d layers; hot_frac %g; GPU bytes saved on this rank %d",
+        "cold experts (stream, %s, host_cold_scales=%s%s): %s; %d layers; hot_frac %g; GPU bytes saved on this rank %d",
         backend,
         state.host_cold_scales,
+        ", mtp=True" if state.is_mtp else "",
         state.settings.path,
         len(state.done),
-        state.settings.hot_frac,
+        eff_hot_frac,
         freed,
     )
+    # Release OS page cache for already-copied non-PLE safetensors so dead checkpoint
+    # pages don't crowd out file-backed PLE tables (PLE_STORE=disk).
+    if state.use_cpu and state.checkpoint_dir and os.path.isdir(state.checkpoint_dir):
+        evicted = 0
+        try:
+            for entry in os.scandir(state.checkpoint_dir):
+                if not entry.is_file() or not entry.name.endswith(".safetensors"):
+                    continue
+                if "ple" in entry.name.lower():
+                    continue
+                fd = os.open(entry.path, os.O_RDONLY)
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    evicted += 1
+                finally:
+                    os.close(fd)
+            if evicted:
+                logger.info(
+                    "cold experts (stream): advised POSIX_FADV_DONTNEED on %d non-PLE safetensors shards",
+                    evicted,
+                )
+        except Exception:  # noqa: BLE001
+            pass
     return len(state.done)

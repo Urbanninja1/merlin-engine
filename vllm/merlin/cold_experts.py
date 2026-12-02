@@ -222,7 +222,12 @@ def dispatch(w1, align, gemms):
 # is computed exactly as before: placement only, output unchanged.
 ADAPTIVE_ENV = "MERLIN_COLD_EXPERTS_ADAPTIVE"
 ADAPTIVE_DEFAULTS = {"PERIOD": 8, "SWAPS": 4, "WINDOW": 64, "MARGIN": 2, "MMAX": 32}
-_ADAPTIVE = {"steps": 0, "settings": "unset", "atexit": False, "epoch": 0}
+_ADAPTIVE = {"steps": 0, "settings": "unset", "atexit": False, "epoch": 0, "prefill_warm_pending": False}
+
+
+def mark_prefill_warm_pending() -> None:
+    """Flag that prefill routing counts were added; trigger a 1-shot hot-set warm-up on next decode."""
+    _ADAPTIVE["prefill_warm_pending"] = True
 # The swap totals reach the host without a sync:
 # after each swap pass the per-layer totals are copied to pinned memory with an
 # event; the next pass logs them (INFO, only when a total changed) once the
@@ -333,24 +338,72 @@ def swap_round(s: ColdSplit, swaps: int, margin: float) -> torch.Tensor | None:
     return swap.sum()
 
 
-def adaptive_step() -> None:
+def _run_swap_pass(swaps: int, margin: float) -> None:
+    """Run one swap pass across all registered adaptive layers.
+
+    CPU-backed layers are batched into ONE single D2H sync + double-buffered async
+    PCIe H2D + 1-kernel GPU zen3_to_marlin_u4 repack (eliminating 48 per-layer
+    syncs and single-threaded CPU unpacking). Non-CPU UVA layers keep swap_round().
+    """
+    cpu_plans = []
+    for s in _REG.values():
+        if s.counts is None:
+            continue
+        if s.cpu_layer is not None:
+            n_hot = s.row_global.numel()
+            n_cold = s.plan.n_local - n_hot
+            k = min(swaps, n_hot, n_cold)
+            if k <= 0:
+                continue
+            cold_score = torch.where(s.cold_map >= 0, s.counts, torch.full_like(s.counts, -1.0))
+            cand_val, cand_g = cold_score.topk(k)
+            vic_val, vic_r = s.counts[s.row_global].topk(k, largest=False)
+            swap = cand_val > vic_val + margin
+            cand_l = s.cold_map[cand_g].long().clamp_min(0)
+            vic_g, vic_l = s.row_global[vic_r], s.row_local[vic_r]
+            cpu_plans.append((s, swap, cand_l, vic_r, cand_g, vic_g, vic_l))
+        else:
+            n = swap_round(s, swaps, margin)
+            if n is not None:
+                if s.moved is None:
+                    s.moved = torch.zeros(1, dtype=torch.long, device=s.counts.device)
+                s.moved.add_(n)
+
+    if cpu_plans:
+        from vllm.stargate import cpu_cold_moe
+
+        totals = cpu_cold_moe.adaptive_promote_batched(cpu_plans)
+        for (s, *_), n in zip(cpu_plans, totals):
+            if s.moved is None:
+                s.moved = torch.zeros(1, dtype=torch.long, device=s.counts.device)
+            s.moved.add_(n)
+
+
+def adaptive_step(is_prefill: bool = False) -> None:
     """Once per engine step on every rank (the runner's execute_model, outside
-    graphs): every PERIOD steps a swap pass, every WINDOW steps a decay."""
+    graphs): every PERIOD steps a swap pass, every WINDOW steps a decay.
+    At prefill->decode transition (``prefill_warm_pending`` and ``not is_prefill``),
+    runs a 1-shot hot-set warm-up burst so decode token 1 starts warm."""
     st = adaptive_settings()
     if st is None or not _REG:
         return
+    if is_prefill:
+        # Avoid wasted mid-prefill swaps; prefill counts accumulate for the prefill->decode warm burst.
+        return
     _ADAPTIVE["steps"] += 1
     step = _ADAPTIVE["steps"]
-    if step % st.period == 0:
+    warm_burst = bool(_ADAPTIVE.get("prefill_warm_pending", False))
+    if warm_burst:
+        _ADAPTIVE["prefill_warm_pending"] = False
+        _ADAPTIVE["epoch"] += 1
+        _log_moved(final=False)
+        burst_k = min(16, max(st.swaps * 2, 8))
+        _run_swap_pass(burst_k, 0.0)
+        _post_moved(step)
+    elif step % st.period == 0:
         _ADAPTIVE["epoch"] += 1  # placement may move
         _log_moved(final=False)  # the last pass's totals
-        for s in _REG.values():
-            if s.counts is not None:
-                n = swap_round(s, st.swaps, st.margin)
-                if n is not None:
-                    if s.moved is None:
-                        s.moved = torch.zeros(1, dtype=torch.long, device=s.counts.device)
-                    s.moved.add_(n)
+        _run_swap_pass(st.swaps, st.margin)
         _post_moved(step)
     if st.window and step % st.window == 0:
         _ADAPTIVE["epoch"] += 1  # counts decay

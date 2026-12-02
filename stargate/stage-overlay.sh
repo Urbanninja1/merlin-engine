@@ -105,9 +105,14 @@ for fn in (
     "lora_shrink_expand_bf16",
     "gpu_suffix_override_i32",
     "cold_staging_create",
+    "cold_staging_doorbell_info",
     "cold_pack_inputs",
     "cold_launch_host",
     "cold_join_and_scatter",
+    "cold_launch_doorbell",
+    "cold_wait_and_scatter_doorbell",
+    "cold_count_all_experts",
+    "zen3_to_marlin_u4",
     "rank1_abliterate_bf16",
     "alloc_pinned_exact",
     "uva_view_of_pinned",
@@ -121,6 +126,9 @@ for fn in (
     "exec_fn_ptr",
     "forward_cpu_direct",
     "pool_stats",
+    "start_doorbell",
+    "stop_doorbell",
+    "gather_experts_to_pinned",
 ):
     assert hasattr(cpu_ops, fn), f"missing CPU op: {fn}"
 print(f"overlay import smoke-test OK: {vllm_file}")

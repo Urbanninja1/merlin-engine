@@ -40,8 +40,14 @@ _CPU_OPS: Any = None
 _CUDA_OPS: Any = None
 _POOL_INITIALIZED = False
 _STAGING_BY_KEY: dict[tuple[int, int], tuple[int, int, int]] = {}  # (dev_idx, K) -> (handle, max_tok, max_pairs)
+_DOORBELL_BY_STAGING: dict[int, int] = {}  # staging_handle -> h_doorbell_ptr
 _PREFILL_STREAMERS: dict[tuple[int, int, int, int], "_PrefillStreamer"] = {}  # (dev_idx, K, N, G)
 _ATEXIT_REGISTERED = False
+
+
+def doorbell_enabled() -> bool:
+    """Use CUDA-graph-safe pinned-memory GPU-polled doorbell (<2 us/layer vs ~25 us cudaLaunchHostFunc)."""
+    return env_flag("STARGATE_CPU_COLD_DOORBELL", default=True)
 
 
 def prefill_gpu_stream_enabled() -> bool:
@@ -131,6 +137,34 @@ def _cleanup_staging() -> None:
     if not _STAGING_BY_KEY:
         return
     try:
+        st = pool_stats()
+        calls = int(st.get("calls", 0))
+        if calls > 0:
+            us = float(st.get("total_compute_us", 0.0))
+            exps = int(st.get("total_experts", 0))
+            pairs = int(st.get("total_pairs", 0))
+            gb = float(st.get("total_bytes_read", 0)) / 1e9
+            logger.info(
+                "cpu_cold_moe shutdown stats: calls=%d avg_exec=%.3fms avg_exp=%.1f avg_pairs=%.1f eff_BW=%.1f GB/s",
+                calls,
+                (us / 1e3) / calls,
+                exps / calls,
+                pairs / calls,
+                gb / max(1e-9, us / 1e6),
+            )
+    except Exception:
+        pass
+    try:
+        cpu_ops = _get_cpu_ops()
+        for h_db in list(_DOORBELL_BY_STAGING.values()):
+            try:
+                cpu_ops.stop_doorbell(h_db)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    _DOORBELL_BY_STAGING.clear()
+    try:
         cuda_ops = _get_cuda_ops()
     except Exception:
         return
@@ -140,6 +174,10 @@ def _cleanup_staging() -> None:
         except Exception:
             pass
     _STAGING_BY_KEY.clear()
+
+
+def _staging_has_doorbell(staging_handle: int) -> bool:
+    return staging_handle in _DOORBELL_BY_STAGING
 
 
 def _get_or_create_staging(device: torch.device, K: int, min_tokens: int = 2048) -> tuple[int, int, int]:
@@ -161,17 +199,27 @@ def _get_or_create_staging(device: torch.device, K: int, min_tokens: int = 2048)
     cuda_ops = _get_cuda_ops()
     with torch.cuda.device(device):
         handle = int(cuda_ops.cold_staging_create(max_tokens, max_pairs, K))
+    db_active = False
+    if doorbell_enabled() and hasattr(cuda_ops, "cold_staging_doorbell_info"):
+        cpu_ops = _get_cpu_ops()
+        if hasattr(cpu_ops, "start_doorbell"):
+            ensure_pool_initialized()
+            h_db, h_view = cuda_ops.cold_staging_doorbell_info(handle)
+            cpu_ops.start_doorbell(int(h_db), int(h_view))
+            _DOORBELL_BY_STAGING[handle] = int(h_db)
+            db_active = True
     entry = (handle, max_tokens, max_pairs)
     _STAGING_BY_KEY[key] = entry
     if not _ATEXIT_REGISTERED:
         atexit.register(_cleanup_staging)
         _ATEXIT_REGISTERED = True
     logger.info(
-        "cpu_cold_moe: allocated pinned UVA ColdStaging on cuda:%d (max_tokens=%d, max_pairs=%d, K=%d)",
+        "cpu_cold_moe: allocated pinned UVA ColdStaging on cuda:%d (max_tokens=%d, max_pairs=%d, K=%d, doorbell=%s)",
         dev_idx,
         max_tokens,
         max_pairs,
         K,
+        db_active,
     )
     return entry
 
@@ -344,13 +392,17 @@ class _PrefillStreamer:
             torch.empty((batch_experts, nb2, g2, 32, 16), dtype=torch.uint8, device=device)
             for _ in range(2)
         ]
-        # Shared K-first int32 scratch: max(B * (K/8) * 2N, B * (N/8) * K) = B * (K/8) * 2N (50 MiB for B=32).
-        kfirst_elems = max(batch_experts * (K // 8) * (2 * N), batch_experts * (N // 8) * K)
-        self.kfirst_buf = torch.empty((kfirst_elems,), dtype=torch.int32, device=device)
+        # Pre-allocated Marlin repack output buffers for 1-kernel zen3_to_marlin_u4
+        # (replaces kfirst_buf + 64x/batch gptq_marlin_moe_repack allocations & Python loop).
+        self.marlin_w13 = torch.empty((batch_experts, K // 16, 2 * N * 2), dtype=torch.int32, device=device)
+        self.marlin_w2 = torch.empty((batch_experts, N // 16, K * 2), dtype=torch.int32, device=device)
+        self.kfirst_buf: torch.Tensor | None = None
 
         self.counts_g = torch.empty((G,), dtype=torch.int32, device=device)
         self.counts_pair_host = torch.empty((2, G), dtype=torch.int32, pin_memory=True)
         self.ev_counts = torch.cuda.Event()
+        self.adaptive_meta_host: torch.Tensor | None = None
+        self.ev_adaptive = torch.cuda.Event()
 
         self.cpu_map_host = torch.empty((G,), dtype=torch.int32, pin_memory=True)
         self.cpu_map_dev = torch.empty((G,), dtype=torch.int32, device=device)
@@ -466,6 +518,35 @@ def _partition_cold_experts(
     return active[:split_idx], cpu_list
 
 
+def _repack_zen3_batch(
+    cuda_ops: Any,
+    streamer: _PrefillStreamer,
+    slot: int,
+    cur_b: int,
+    K: int,
+    N: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Convert dev_w13/dev_w2 [cur_b, ...] Zen-3 bytes -> Marlin int32 in 1 kernel each (0 allocs)."""
+    if hasattr(cuda_ops, "zen3_to_marlin_u4"):
+        w1_marlin = streamer.marlin_w13[:cur_b]
+        w2_marlin = streamer.marlin_w2[:cur_b]
+        cuda_ops.zen3_to_marlin_u4(streamer.dev_w13[slot][:cur_b], w1_marlin)
+        cuda_ops.zen3_to_marlin_u4(streamer.dev_w2[slot][:cur_b], w2_marlin)
+        return w1_marlin, w2_marlin
+    import vllm._custom_ops as vllm_ops
+
+    if streamer.kfirst_buf is None:
+        kfirst_elems = max(streamer.B * (K // 8) * (2 * N), streamer.B * (N // 8) * K)
+        streamer.kfirst_buf = torch.empty((kfirst_elems,), dtype=torch.int32, device=streamer.device)
+    kf13 = streamer.kfirst_buf[: cur_b * (K // 8) * (2 * N)].view(cur_b, K // 8, 2 * N)
+    cuda_ops.zen3_to_kfirst_u4(streamer.dev_w13[slot][:cur_b], kf13)
+    w1_marlin = vllm_ops.gptq_marlin_moe_repack(kf13, K, 2 * N, 4, is_a_8bit=False)
+    kf2 = streamer.kfirst_buf[: cur_b * (N // 8) * K].view(cur_b, N // 8, K)
+    cuda_ops.zen3_to_kfirst_u4(streamer.dev_w2[slot][:cur_b], kf2)
+    w2_marlin = vllm_ops.gptq_marlin_moe_repack(kf2, N, K, 4, is_a_8bit=False)
+    return w1_marlin, w2_marlin
+
+
 def _run_split_prefill_hybrid(
     split: Any,
     gemms: Any,
@@ -474,8 +555,6 @@ def _run_split_prefill_hybrid(
     rows: torch.Tensor,
 ) -> torch.Tensor:
     """Stage-3 eager hybrid prefill: overlapped Hot GPU + Zen-3 CPU (light cold) + PCIe GPU Marlin (heavy cold)."""
-    import vllm._custom_ops as vllm_ops
-
     hs: torch.Tensor = kw["hidden_states"]
     topk_ids: torch.Tensor = kw["topk_ids"]
     topk_weights: torch.Tensor = kw["topk_weights"]
@@ -494,8 +573,21 @@ def _run_split_prefill_hybrid(
     streamer = _get_or_create_prefill_streamer(hs.device, K, N, G)
     main_stream = torch.cuda.current_stream(hs.device)
 
-    # 1. Count active cold experts on GPU (~5 us) and pull [counts, cold_map] (4 KiB) to pinned host.
-    cuda_ops.cold_count_experts(topk_ids, split.cold_map, streamer.counts_g)
+    # 1. Count routed experts on GPU (~3 us), feed prompt routing into adaptive hot-set
+    #    counts (so decode token 1 starts warm), and pull [counts, cold_map] (4 KiB) to host.
+    if hasattr(cuda_ops, "cold_count_all_experts"):
+        cuda_ops.cold_count_all_experts(topk_ids, streamer.counts_g)
+        if split.counts is not None:
+            from vllm.merlin import cold_experts as CE
+
+            st_adapt = CE.adaptive_settings()
+            if st_adapt is not None and M > st_adapt.mmax:
+                # Scale-invariant prompt frequency so domain experts lead the prefill->decode
+                # warm burst without double-counting eager decode batches (M <= mmax).
+                split.counts.add_(streamer.counts_g.float(), alpha=32.0 / max(1, M))
+                CE.mark_prefill_warm_pending()
+    else:
+        cuda_ops.cold_count_experts(topk_ids, split.cold_map, streamer.counts_g)
     streamer.counts_pair_host[0].copy_(streamer.counts_g, non_blocking=True)
     streamer.counts_pair_host[1].copy_(split.cold_map, non_blocking=True)
     streamer.ev_counts.record(main_stream)
@@ -523,8 +615,9 @@ def _run_split_prefill_hybrid(
         t_cpu_pair_ms=_prefill_cpu_pair_ms(),
     )
 
-    # 2. Launch CPU Zen-3 AVX2 on cold_stream FIRST so all 56 cores overlap with Hot GPU + PCIe streaming.
+    # 2. Launch CPU Zen-3 AVX2 FIRST so all 56 cores overlap with Hot GPU + PCIe streaming.
     has_cpu = len(cpu_list) > 0
+    use_doorbell = _staging_has_doorbell(staging)
     if has_cpu:
         streamer.cpu_map_host.fill_(-1)
         for _, g, le in cpu_list:
@@ -539,7 +632,10 @@ def _run_split_prefill_hybrid(
             mul_in_gemm2,
             mul_on_input,
         )
-        cuda_ops.cold_launch_host(cb_ctx, staging, True)
+        if use_doorbell:
+            cuda_ops.cold_launch_doorbell(cpu_layer.handle, staging)
+        else:
+            cuda_ops.cold_launch_host(cb_ctx, staging, True)
 
     # 3. Execute Hot GPU Marlin on main_stream into shared `rows`.
     common = dict(kw)
@@ -621,20 +717,12 @@ def _run_split_prefill_hybrid(
         if n_batches > 1:
             enqueue_h2d(1)
 
-        k_words_13 = K // 8
-        n_words_2 = N // 8
         for bi in range(n_batches):
             slot = bi & 1
             cur_b = len(batches[bi])
             main_stream.wait_event(streamer.h2d_done[slot])
 
-            kf13 = streamer.kfirst_buf[: cur_b * k_words_13 * (2 * N)].view(cur_b, k_words_13, 2 * N)
-            cuda_ops.zen3_to_kfirst_u4(streamer.dev_w13[slot][:cur_b], kf13)
-            w1_marlin = vllm_ops.gptq_marlin_moe_repack(kf13, K, 2 * N, 4, is_a_8bit=False)
-
-            kf2 = streamer.kfirst_buf[: cur_b * n_words_2 * K].view(cur_b, n_words_2, K)
-            cuda_ops.zen3_to_kfirst_u4(streamer.dev_w2[slot][:cur_b], kf2)
-            w2_marlin = vllm_ops.gptq_marlin_moe_repack(kf2, N, K, 4, is_a_8bit=False)
+            w1_marlin, w2_marlin = _repack_zen3_batch(cuda_ops, streamer, slot, cur_b, K, N)
 
             if split.scale1.device.type == "cpu":
                 s1_batch = streamer.dev_s1[slot][:cur_b]
@@ -675,7 +763,10 @@ def _run_split_prefill_hybrid(
 
     # 5. Join overlapped Zen-3 CPU cold outputs and scatter into shared `rows`.
     if has_cpu:
-        cuda_ops.cold_join_and_scatter(rows, staging, True)
+        if use_doorbell:
+            cuda_ops.cold_wait_and_scatter_doorbell(rows, staging)
+        else:
+            cuda_ops.cold_join_and_scatter(rows, staging, True)
     return rows
 
 
@@ -706,6 +797,7 @@ def run_split(
     cuda_ops = _get_cuda_ops()
     cb_ctx, staging = cpu_layer.ensure_cuda_ctx(hs.device)
     use_overlap = overlap_enabled() and (split_align.hot is not None)
+    use_doorbell = _staging_has_doorbell(staging)
 
     # 1. Pack cold routing metadata + unique cold token activations to pinned UVA staging.
     cuda_ops.cold_pack_inputs(
@@ -718,8 +810,11 @@ def run_split(
         mul_on_input,
     )
 
-    # 2. If overlapping: fork cold_stream & enqueue Zen-3 CPU callback before Hot GPU Marlin.
-    if use_overlap:
+    # 2. Fork/ring Zen-3 CPU cold experts before Hot GPU Marlin (100% overlapped on main_stream with doorbell).
+    if use_doorbell:
+        if use_overlap:
+            cuda_ops.cold_launch_doorbell(cpu_layer.handle, staging)
+    elif use_overlap:
         cuda_ops.cold_launch_host(cb_ctx, staging, True)
 
     # 3. Execute Hot GPU Marlin on main_stream into `rows`.
@@ -740,13 +835,183 @@ def run_split(
             }
         )
 
-    # 4. If not overlapping: enqueue Zen-3 CPU callback inline on main_stream.
+    # 4. If not overlapping: launch Zen-3 CPU inline after Hot GPU Marlin.
     if not use_overlap:
-        cuda_ops.cold_launch_host(cb_ctx, staging, False)
+        if use_doorbell:
+            cuda_ops.cold_launch_doorbell(cpu_layer.handle, staging)
+        else:
+            cuda_ops.cold_launch_host(cb_ctx, staging, False)
 
-    # 5. Join cold_stream (if overlapped) and scatter compact cold rows into `rows`.
-    cuda_ops.cold_join_and_scatter(rows, staging, use_overlap)
+    # 5. Wait for CPU completion and scatter compact cold rows into `rows`.
+    if use_doorbell:
+        cuda_ops.cold_wait_and_scatter_doorbell(rows, staging)
+    else:
+        cuda_ops.cold_join_and_scatter(rows, staging, use_overlap)
     return rows
+
+
+def adaptive_promote_batched(
+    layer_plans: list[tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+) -> list[torch.Tensor]:
+    """Promote swapped cold experts across all CPU-backed layers with ONE single batched D2H sync
+    and double-buffered async PCIe H2D + 1-kernel GPU zen3_to_marlin_u4 repack (0 CPU unpack).
+
+    Each item in ``layer_plans`` is ``(split, swap, cand_l, vic_r, cand_g, vic_g, vic_l)``
+    where all tensors are 1-D length-k device tensors (same k across items or padded to max_k).
+    Updates hot weights, hot scales, and hot/cold maps cleanly on main_stream.
+    Returns ``[swap.sum() for each layer]``.
+    """
+    if not layer_plans:
+        return []
+
+    first_split = layer_plans[0][0]
+    dev = first_split.hot_w1.device
+    n_layers = len(layer_plans)
+    max_k = max(int(item[1].numel()) for item in layer_plans)
+
+    # 1. Single stacked [n_layers, 2, max_k] D2H transfer for ALL layers' (swap, cand_l).
+    stacked = torch.zeros((n_layers, 2, max_k), dtype=torch.int64, device=dev)
+    for i, (_s, swap, cand_l, _vic_r, _cg, _vg, _vl) in enumerate(layer_plans):
+        ki = int(swap.numel())
+        stacked[i, 0, :ki] = swap.to(torch.int64)
+        stacked[i, 1, :ki] = cand_l.to(torch.int64)
+
+    cpu_layer0: CpuColdLayer = first_split.cpu_layer
+    G0 = int(first_split.cold_map.numel())
+    use_fast_gpu = dev.type == "cuda"
+    if use_fast_gpu:
+        streamer = _get_or_create_prefill_streamer(dev, cpu_layer0.K, cpu_layer0.N, G0)
+        if streamer.adaptive_meta_host is None or streamer.adaptive_meta_host.shape != stacked.shape:
+            streamer.adaptive_meta_host = torch.empty(stacked.shape, dtype=torch.int64, pin_memory=True)
+        main_stream = torch.cuda.current_stream(dev)
+        streamer.adaptive_meta_host.copy_(stacked, non_blocking=True)
+        streamer.ev_adaptive.record(main_stream)
+        streamer.ev_adaptive.synchronize()
+        meta_cpu = streamer.adaptive_meta_host
+    else:
+        streamer = None
+        main_stream = None
+        meta_cpu = stacked.detach().to("cpu")
+
+    # 2. Identify only layers with >= 1 active swap.
+    active_jobs: list[tuple[int, Any, list[int], list[int], torch.Tensor]] = []
+    for i, (s, swap, _cand_l, vic_r, _cg, _vg, _vl) in enumerate(layer_plans):
+        ki = int(swap.numel())
+        sw_list = meta_cpu[i, 0, :ki].tolist()
+        cl_list = meta_cpu[i, 1, :ki].tolist()
+        pos = [j for j, flg in enumerate(sw_list) if flg]
+        if not pos:
+            continue
+        lids = [int(cl_list[j]) for j in pos]
+        vic_active = vic_r[pos]
+        active_jobs.append((i, s, pos, lids, vic_active))
+
+    if active_jobs and use_fast_gpu and streamer is not None:
+        cuda_ops = _get_cuda_ops()
+        cpu_ops = _get_cpu_ops()
+
+        # Group jobs by compatible (K, N, G) — in practice all 48+1 layers share the same streamer.
+        # Split any job exceeding B_cap into chunks of B_cap (rare; default B_cap=32).
+        flat_jobs: list[tuple[Any, list[int], torch.Tensor, _PrefillStreamer]] = []
+        for _i, s, _pos, lids, vic_active in active_jobs:
+            cl: CpuColdLayer = s.cpu_layer
+            st = _get_or_create_prefill_streamer(dev, cl.K, cl.N, int(s.cold_map.numel()))
+            if s.scale1.device.type == "cpu" or s.scale2.device.type == "cpu":
+                st.ensure_scale_buffers(
+                    tuple(s.scale1.shape[1:]),
+                    tuple(s.scale2.shape[1:]),
+                    s.scale1.dtype,
+                    s.scale2.dtype,
+                )
+            for off in range(0, len(lids), st.B):
+                flat_jobs.append((s, lids[off : off + st.B], vic_active[off : off + st.B], st))
+
+        # Double-buffered ping-pong promotion across all active layers on st.h2d_stream -> main_stream.
+        n_jobs = len(flat_jobs)
+
+        def enqueue_promote(ji: int) -> None:
+            slot = ji & 1
+            s, lids, _vic_active, st = flat_jobs[ji]
+            cur_b = len(lids)
+            cl: CpuColdLayer = s.cpu_layer
+            h2d = st.h2d_stream
+            if st.h2d_used[slot]:
+                st.h2d_done[slot].synchronize()
+            cpu_ops.gather_experts_to_pinned(cl.handle, lids, st.pin_w13[slot], st.pin_w2[slot])
+            b_lids_h = st.batch_lids_host[slot]
+            for local_slot, le in enumerate(lids):
+                b_lids_h[local_slot] = le
+            lids_cpu = b_lids_h[:cur_b]
+            host_s1 = s.scale1.device.type == "cpu"
+            host_s2 = s.scale2.device.type == "cpu"
+            if host_s1:
+                torch.index_select(s.scale1, 0, lids_cpu, out=st.pin_s1[slot][:cur_b])
+            if host_s2:
+                torch.index_select(s.scale2, 0, lids_cpu, out=st.pin_s2[slot][:cur_b])
+            with torch.cuda.stream(h2d):
+                if st.consume_used[slot]:
+                    h2d.wait_event(st.consume_done[slot])
+                st.dev_w13[slot][:cur_b].copy_(st.pin_w13[slot][:cur_b], non_blocking=True)
+                st.dev_w2[slot][:cur_b].copy_(st.pin_w2[slot][:cur_b], non_blocking=True)
+                if host_s1:
+                    st.dev_s1[slot][:cur_b].copy_(st.pin_s1[slot][:cur_b], non_blocking=True)
+                if host_s2:
+                    st.dev_s2[slot][:cur_b].copy_(st.pin_s2[slot][:cur_b], non_blocking=True)
+                if not host_s1 or not host_s2:
+                    st.batch_lids_dev[slot][:cur_b].copy_(lids_cpu, non_blocking=True)
+                st.h2d_done[slot].record(h2d)
+                st.h2d_used[slot] = True
+
+        enqueue_promote(0)
+        if n_jobs > 1:
+            enqueue_promote(1)
+
+        for ji in range(n_jobs):
+            slot = ji & 1
+            s, lids, vic_active, st = flat_jobs[ji]
+            cur_b = len(lids)
+            cl: CpuColdLayer = s.cpu_layer
+            main_stream.wait_event(st.h2d_done[slot])
+
+            w1_marlin, w2_marlin = _repack_zen3_batch(cuda_ops, st, slot, cur_b, cl.K, cl.N)
+            s.hot_w1.index_copy_(0, vic_active, w1_marlin)
+            s.hot_w2.index_copy_(0, vic_active, w2_marlin)
+            if s.hot_s1 is not None:
+                if s.scale1.device.type == "cpu":
+                    s.hot_s1.index_copy_(0, vic_active, st.dev_s1[slot][:cur_b])
+                else:
+                    s.hot_s1.index_copy_(0, vic_active, s.scale1.index_select(0, st.batch_lids_dev[slot][:cur_b]))
+            if s.hot_s2 is not None:
+                if s.scale2.device.type == "cpu":
+                    s.hot_s2.index_copy_(0, vic_active, st.dev_s2[slot][:cur_b])
+                else:
+                    s.hot_s2.index_copy_(0, vic_active, s.scale2.index_select(0, st.batch_lids_dev[slot][:cur_b]))
+            st.consume_done[slot].record(main_stream)
+            st.consume_used[slot] = True
+
+            if ji + 2 < n_jobs:
+                enqueue_promote(ji + 2)
+    elif active_jobs:
+        # CPU unit-test fallback path.
+        for _i, s, pos, _lids, _vic_active in active_jobs:
+            _s, swap, cand_l, vic_r, _cg, _vg, _vl = layer_plans[_i]
+            adaptive_copy_hot_weights(s, cand_l, vic_r, swap)
+
+    # 3. Publish updated hot/cold maps on main_stream ONLY for layers with active swaps
+    #    (or for every layer on CPU fallback; all tensor ops are cheap on GPU).
+    active_set = {item[0] for item in active_jobs}
+    totals: list[torch.Tensor] = []
+    for i, (s, swap, cand_l, vic_r, cand_g, vic_g, vic_l) in enumerate(layer_plans):
+        if i in active_set:
+            hot_r = vic_r.to(s.hot_map.dtype)
+            s.hot_map[cand_g] = torch.where(swap, hot_r, s.hot_map[cand_g])
+            s.cold_map[cand_g] = torch.where(swap, torch.full_like(hot_r, -1), s.cold_map[cand_g])
+            s.hot_map[vic_g] = torch.where(swap, torch.full_like(hot_r, -1), s.hot_map[vic_g])
+            s.cold_map[vic_g] = torch.where(swap, vic_l.to(s.cold_map.dtype), s.cold_map[vic_g])
+            s.row_global[vic_r] = torch.where(swap, cand_g, vic_g)
+            s.row_local[vic_r] = torch.where(swap, cand_l, vic_l)
+        totals.append(swap.sum())
+    return totals
 
 
 def adaptive_copy_hot_weights(
@@ -755,26 +1020,53 @@ def adaptive_copy_hot_weights(
     vic_r: torch.Tensor,
     swap: torch.Tensor,
 ) -> None:
-    """Promote swapped cold experts from the Zen-3 CPU bank into GPU Marlin hot slots.
-
-    Called between steps (outside CUDA graphs) by ``cold_experts.swap_round``.
-    Unpacks only the ``<= SWAPS`` (typically 0..4) active candidates back to
-    N-first on CPU, uploads them to GPU, and Marlin-repacks them in place.
-    """
-    # Single stacked D2H sync for both swap flags and candidate local IDs.
+    """Promote swapped cold experts from the Zen-3 CPU bank into GPU Marlin hot slots
+    for a single layer (fast GPU zen3_to_marlin_u4 on CUDA; CPU unpack fallback for CPU tests)."""
     meta_cpu = torch.stack((swap.to(torch.int64), cand_l.to(torch.int64)), dim=0).detach().to("cpu")
     swap_list = meta_cpu[0].tolist()
     active_pos = [i for i, flag in enumerate(swap_list) if flag]
     if not active_pos:
         return
 
-    from vllm.merlin import moe_repack_chunk
-
     dev = split.hot_w1.device
     cand_active = meta_cpu[1][active_pos]
     vic_active = vic_r[active_pos]
-
     cpu_layer: CpuColdLayer = split.cpu_layer
+
+    if dev.type == "cuda":
+        cuda_ops = _get_cuda_ops()
+        cpu_ops = _get_cpu_ops()
+        lids = [int(x) for x in cand_active.tolist()]
+        st = _get_or_create_prefill_streamer(dev, cpu_layer.K, cpu_layer.N, int(split.cold_map.numel()))
+        if split.scale1.device.type == "cpu" or split.scale2.device.type == "cpu":
+            st.ensure_scale_buffers(
+                tuple(split.scale1.shape[1:]),
+                tuple(split.scale2.shape[1:]),
+                split.scale1.dtype,
+                split.scale2.dtype,
+            )
+        for off in range(0, len(lids), st.B):
+            chunk = lids[off : off + st.B]
+            v_chunk = vic_active[off : off + st.B]
+            cur_b = len(chunk)
+            slot = 0
+            if st.h2d_used[slot]:
+                st.h2d_done[slot].synchronize()
+            cpu_ops.gather_experts_to_pinned(cpu_layer.handle, chunk, st.pin_w13[slot], st.pin_w2[slot])
+            st.dev_w13[slot][:cur_b].copy_(st.pin_w13[slot][:cur_b], non_blocking=False)
+            st.dev_w2[slot][:cur_b].copy_(st.pin_w2[slot][:cur_b], non_blocking=False)
+            w1_marlin, w2_marlin = _repack_zen3_batch(cuda_ops, st, slot, cur_b, cpu_layer.K, cpu_layer.N)
+            split.hot_w1.index_copy_(0, v_chunk, w1_marlin)
+            split.hot_w2.index_copy_(0, v_chunk, w2_marlin)
+            c_sub = cand_active[off : off + st.B]
+            if split.scale1.device.type == "cpu" and split.hot_s1 is not None:
+                split.hot_s1.index_copy_(0, v_chunk, split.scale1.index_select(0, c_sub).to(dev, non_blocking=False))
+            if split.scale2.device.type == "cpu" and split.hot_s2 is not None:
+                split.hot_s2.index_copy_(0, v_chunk, split.scale2.index_select(0, c_sub).to(dev, non_blocking=False))
+        return
+
+    from vllm.merlin import moe_repack_chunk
+
     w13_nf_cpu, w2_nf_cpu = cpu_layer.unpack_experts_to_nfirst(cand_active)
 
     repack_chunk = moe_repack_chunk.chunk_bytes() or (64 << 20)

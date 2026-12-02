@@ -25,6 +25,8 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
         return True
     if draft is None or target is None:
         return False
+    if not hasattr(draft, "weight") or not hasattr(target, "weight"):
+        return False
     # torch.equal on GPU allocates a bool mask the size of the input.
     # Use the faster GPU path when there is plenty of headroom;
     # otherwise compare on CPU.
@@ -114,7 +116,20 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
             draft_head = quantized_lm_head_copy(
                 target_lm_head, speculative_config.draft_lm_head_quantization
             )
-        if draft_lm_head is not None:
+        if draft_lm_head is not None and draft_lm_head is not draft_head:
+            import gc
+
+            del eagle_model.lm_head
+            w = getattr(draft_lm_head, "weight", None)
+            dev = w.device if isinstance(w, torch.Tensor) else None
+            del w
+            draft_lm_head._parameters.clear()
+            draft_lm_head._buffers.clear()
+            del draft_lm_head
+            gc.collect()
+            if dev is not None and dev.type == "cuda":
+                torch.accelerator.empty_cache()
+        elif draft_lm_head is not None:
             del eagle_model.lm_head
         eagle_model.lm_head = draft_head
 
