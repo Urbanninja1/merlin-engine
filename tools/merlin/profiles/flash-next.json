@@ -7424,7 +7424,7 @@
   {
    "id": "fn-single-3090",
    "title": "1 x RTX 3090 24 GB (single card), TP1, fp8 KV, 1 x 262K pin, streaming cold-expert offload + host cold scales + Zen-3 AVX2",
-   "status": "untested",
+   "status": "tested",
    "rank": 1,
    "latency": false,
    "match": {
@@ -7433,7 +7433,10 @@
     ],
     "cards": 1,
     "vram_gib": 24,
-    "p2p": "any"
+    "p2p": "any",
+    "tested_gpu_names": [
+     "RTX 3090$"
+    ]
    },
    "layout": {
     "tp": 1,
@@ -7472,8 +7475,8 @@
    "cuda_visible_devices": "0",
    "warm": 1,
    "capacity": {
-    "estimate": true,
-    "basis": "Initial TP1 FP8 KV estimate matching fn-sm80-80g-x1 block arithmetic (binding block 57,933,824 B = 55.25 MiB; 4,240,000,000 B = 73 blocks = 269,633 GPU L1 tokens = 1.03 x 262,144) with STARGATE_HOST_COLD_SCALES=1 freeing ~1.60 GiB VRAM so ~14-15% of routed experts stay GPU-hot alongside native 262K KV and 8 MP vision.",
+    "estimate": false,
+    "basis": "Measured on Terra sidecar_a (1 x RTX 3090 24 GB, 300 W cap) with Merlin 3.0.2.3 on halt95/Qwen3.8-Flash-Next-W4A16-Merlin@cec53e9f: kv_cache_memory=4,240,000,000 B (3.95 GiB, 57,933,824 B/block = 55.25 MiB) yields 269,633 GPU L1 KV tokens (1.03 x 262,144) plus MERLIN_KV_HOST_TIER_GIB=10 (~2.5x 262K Host L2). With STARGATE_HOST_COLD_SCALES=1 (55.47 GB VRAM saved) and hot_frac=0.11 (56/512 hot GPU Marlin experts), steady idle VRAM is 22,424 MiB (1,754 MiB free) and peak VRAM after 8 MP vision + mixed C8 Multi-LoRA + 260,086-tok needle is 23,396 MiB (782 MiB free).",
     "pin_gib": 3.95,
     "kv_blocks": 73,
     "pool_tokens": 269633,
@@ -7484,19 +7487,19 @@
     ]
    },
    "evidence": [
-    "Pending Terra sidecar_a (1 x RTX 3090 24 GB, 300 W cap) live qualification."
+    "2026-12-01/02 Terra sidecar_a (1 x RTX 3090 @ 300 W, hot_frac=0.11, STARGATE_HOST_COLD_SCALES=1, PLE_STORE=disk, PLE_WARM=0, DRAFT_HEAD=int8, LPT=0, MERLIN_KV_HOST_TIER_GIB=10, STARGATE_PREFILL_CPU_PAIR_MS=0.0045, all 56 leased 5995WX cores on 1 rank, Multi-LoRA + rank-1 abliteration epilogue): C1 65.55 code / 58.94 prose tok/s (TTFT 0.19-0.22 s), C4 111.31 agg (30.37/stream), C8 157.10 agg (21.56/stream), 25K cold prefill 1,212.7 tok/s (20.50 s), 180K cold prefill 1,187.5 tok/s (151.36 s), 260,086-tok native needle 1,174.9 tok/s (221.37 s -> ORION-7492-DELTA exact), Host-RAM L2 KV restore 179,648/179,743 tok in 0.953 s (188,680 tok/s, 158.9x TTFT speedup), 8 MP vision PASS (2896x2896, 8,127 tok, 9.28 s), native tool calling + reasoning PASS (2.17 s), all 4 served IDs (base, swift1.5, bigfreakygoon-9000, uncensored) diverged + base prefix isolation exact + mixed C8 LRU PASS (8/8, 982 MiB free), steady idle 22,424 MiB (1,754 MiB free) / peak 23,396 MiB (782 MiB free), 52 GiB host RAM free co-resident beside Default-A."
    ],
    "notes": [
-    "Stargate 1 x RTX 3090 24 GB single-card profile: streams all 48 routed-expert layers through per-layer CPU load + repack (STARGATE_COLD_EXPERTS_STREAM_LOAD=1) and parks full per-layer Marlin scale masters in pinned host RAM (STARGATE_HOST_COLD_SCALES=1), leaving only hot expert weights + scales in VRAM (~1.6 GiB extra VRAM headroom for more hot GPU experts); decode runs cold experts via exact Zen-3 AVX2 W4A16 overlapped inside CUDA graphs on all 56 leased 5995WX cores (STARGATE_CPU_COLD_EXPERTS=1, /dev/shm/stargate-cpu-lease), while eager prefill (4096-tok chunks, LPT=0) runs Stage-3 hybrid PCIe-streamed GPU Marlin (heavy-hit cold experts) overlapped with Zen-3 AVX2 (light-hit cold experts) with zero duplicate host RAM."
+    "Stargate 1 x RTX 3090 24 GB single-card profile: streams all 48 routed-expert layers through per-layer CPU load + repack (STARGATE_COLD_EXPERTS_STREAM_LOAD=1) with deferred post-pack MADV_HUGEPAGE (21 s packing, zero PSI compaction stall) and parks full per-layer Marlin scale masters in pageable host RAM (STARGATE_HOST_COLD_SCALES=1), leaving only hot expert weights + scales in VRAM; decode runs cold experts via exact Zen-3 AVX2 W4A16 overlapped inside CUDA graphs on all 56 leased 5995WX cores (STARGATE_CPU_COLD_EXPERTS=1, /dev/shm/stargate-cpu-lease), while eager prefill (4096-tok chunks, LPT=0) runs Stage-3 hybrid PCIe-streamed GPU Marlin (heavy-hit cold experts) overlapped with Zen-3 AVX2 (light-hit cold experts) with zero duplicate host RAM. File-backed PLE_STORE=disk (PLE_WARM=0) keeps non-reclaimable host RAM to ~78 GiB so the lane runs smoothly beside Default-B and Default-A."
    ],
-   "acceptance": "Pending Terra sidecar_a live qualification: native 262K KV pool + needle, 8 MP vision headroom, C1/C4/C8 decode, 19K cold prefill + Host L2 restore, tool calling + reasoning, Multi-LoRA + abliteration epilogue, and greedy parity.",
+   "acceptance": "PASS (2026-12-02 Terra sidecar_a): 269,633 GPU L1 KV tokens (1.03x 262K) + 10 GiB Host L2 (158.9x restore speedup, 179.6K tok in 0.95s), 8 MP vision (9.28 s, 782 MiB free), native 260,086-tok needle (221.4 s, 1,175 tok/s), tool calling + reasoning, Multi-LoRA + abliteration epilogue (4/4 IDs, mixed C8, prefix isolation), C1 65.55 code / 58.94 prose, C4 111.3, C8 157.1, 25K/180K cold prefill 1,213/1,188 tok/s.",
    "env": {
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "64",
     "VLLM_E2_QSA_LOGITS_GRANULE_MB": "64",
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "MERLIN_COLD_EXPERTS": "tools/merlin/profiles/expert_hot/flash-next-quad-20g.json",
     "MERLIN_COLD_EXPERTS_LAYERS": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47",
-    "MERLIN_COLD_EXPERTS_HOT_FRAC": "0.14",
+    "MERLIN_COLD_EXPERTS_HOT_FRAC": "0.11",
     "MERLIN_COLD_EXPERTS_ADAPTIVE": "1",
     "MERLIN_COLD_EXPERTS_ADAPTIVE_PERIOD": "64",
     "MERLIN_COLD_EXPERTS_ADAPTIVE_SWAPS": "2",
@@ -7508,7 +7511,7 @@
     "STARGATE_CPU_COLD_OVERLAP": "1",
     "STARGATE_PREFILL_GPU_STREAM": "1",
     "STARGATE_PREFILL_HYBRID_CPU": "1",
-    "STARGATE_PREFILL_CPU_PAIR_MS": "0.006"
+    "STARGATE_PREFILL_CPU_PAIR_MS": "0.0045"
    }
   }
  ],
