@@ -381,13 +381,15 @@ def _process_stage2_cpu_layer(
         hot_s2 = None
 
     if state.host_cold_scales:
-        pin_s13 = torch.empty(marlin_s13.shape, dtype=marlin_s13.dtype, device="cpu", pin_memory=True)
-        pin_s13.copy_(marlin_s13)
-        pin_s2 = torch.empty(marlin_s2.shape, dtype=marlin_s2.dtype, device="cpu", pin_memory=True)
-        pin_s2.copy_(marlin_s2)
+        # Pageable CPU tensors: Stage-3 prefill gathers selected rows into its
+        # own small pinned ping-pong ring, and adaptive swap copies <=4 rows.
+        # Avoiding 96 x cudaHostAlloc saves ~1.88 GiB of locked pinned RAM and
+        # prevents boot-time pin stalls.
+        host_s13 = marlin_s13.detach().to("cpu", non_blocking=False).contiguous()
+        host_s2 = marlin_s2.detach().to("cpu", non_blocking=False).contiguous()
         del marlin_s13, marlin_s2
-        replace_parameter(module, "w13_weight_scale", pin_s13)
-        replace_parameter(module, "w2_weight_scale", pin_s2)
+        replace_parameter(module, "w13_weight_scale", host_s13)
+        replace_parameter(module, "w2_weight_scale", host_s2)
     else:
         replace_parameter(module, "w13_weight_scale", marlin_s13)
         replace_parameter(module, "w2_weight_scale", marlin_s2)

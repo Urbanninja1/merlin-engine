@@ -95,7 +95,7 @@ struct HugeAllocMeta {
     size_t bytes;
 };
 
-torch::Tensor alloc_huge_tensor(const std::vector<int64_t>& sizes, torch::ScalarType dtype) {
+torch::Tensor alloc_huge_tensor(const std::vector<int64_t>& sizes, torch::ScalarType dtype, bool advise_before_fault = true) {
     int64_t numel = 1;
     for (int64_t d : sizes) numel *= d;
     const size_t elem_sz = torch::elementSize(dtype);
@@ -118,7 +118,9 @@ torch::Tensor alloc_huge_tensor(const std::vector<int64_t>& sizes, torch::Scalar
     const size_t tail = span - head - alloc_bytes;
     if (tail > 0) ::munmap(reinterpret_cast<void*>(aligned + alloc_bytes), tail);
     void* ptr = reinterpret_cast<void*>(aligned);
-    ::madvise(ptr, alloc_bytes, MADV_HUGEPAGE);
+    if (advise_before_fault) {
+        ::madvise(ptr, alloc_bytes, MADV_HUGEPAGE);
+    }
 
     auto* meta = new HugeAllocMeta{ptr, alloc_bytes};
     auto deleter = [meta](void*) {
@@ -131,6 +133,15 @@ torch::Tensor alloc_huge_tensor(const std::vector<int64_t>& sizes, torch::Scalar
         deleter,
         torch::TensorOptions().dtype(dtype).device(torch::kCPU)
     );
+}
+
+void advise_huge_tensor(const torch::Tensor& t) {
+    constexpr size_t kHuge = size_t(2) << 20;
+    const size_t raw_bytes = size_t(t.numel()) * size_t(t.element_size());
+    const size_t alloc_bytes = ((raw_bytes + kHuge - 1) / kHuge) * kHuge;
+    if (alloc_bytes > 0) {
+        ::madvise(t.data_ptr(), alloc_bytes, MADV_HUGEPAGE);
+    }
 }
 
 // ------------------------------------------------------------------ BF16 / AVX2 math
@@ -1172,10 +1183,16 @@ std::tuple<int64_t, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> 
     TORCH_CHECK(s2_nfirst.size(0) == E && s2_nfirst.size(1) == K && s2_nfirst.size(2) == G2,
                 "s2_nfirst shape mismatch");
 
-    auto w13_zen3 = alloc_huge_tensor({E, w13_n / 8, G1, 32, 16}, torch::kUInt8);
-    auto w2_zen3 = alloc_huge_tensor({E, K / 8, G2, 32, 16}, torch::kUInt8);
-    auto s13_zen3 = alloc_huge_tensor({E, w13_n / 8, G1, 8}, torch::kBFloat16);
-    auto s2_zen3 = alloc_huge_tensor({E, K / 8, G2, 8}, torch::kBFloat16);
+    // Allocate 2 MiB-aligned anonymous buffers WITHOUT pre-fault MADV_HUGEPAGE:
+    // under Linux transparent_hugepage/defrag=madvise, pre-fault MADV_HUGEPAGE
+    // makes all 56 worker threads contend on synchronous direct compaction
+    // whenever page cache is fragmented (multi-minute boot stall + PSI spike).
+    // Calling MADV_HUGEPAGE right after parallel packing lets khugepaged
+    // collapse cleanly into 2 MiB hugepages in the background with zero stall.
+    auto w13_zen3 = alloc_huge_tensor({E, w13_n / 8, G1, 32, 16}, torch::kUInt8, /*advise_before_fault=*/false);
+    auto w2_zen3 = alloc_huge_tensor({E, K / 8, G2, 32, 16}, torch::kUInt8, /*advise_before_fault=*/false);
+    auto s13_zen3 = alloc_huge_tensor({E, w13_n / 8, G1, 8}, torch::kBFloat16, /*advise_before_fault=*/false);
+    auto s2_zen3 = alloc_huge_tensor({E, K / 8, G2, 8}, torch::kBFloat16, /*advise_before_fault=*/false);
 
     ColdWorkerPool::instance().pack_nfirst_parallel(
         w13_nfirst.data_ptr<int32_t>(), w13_zen3.data_ptr<uint8_t>(), E, w13_n, K
@@ -1183,6 +1200,8 @@ std::tuple<int64_t, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> 
     ColdWorkerPool::instance().pack_nfirst_parallel(
         w2_nfirst.data_ptr<int32_t>(), w2_zen3.data_ptr<uint8_t>(), E, K, N
     );
+    advise_huge_tensor(w13_zen3);
+    advise_huge_tensor(w2_zen3);
 
     // Pack scales [E, N_out, G] -> [E, N_out/8, G, 8]
     auto pack_scales = [](const uint16_t* src, uint16_t* dst, int E_, int N_out, int G_) {
@@ -1210,6 +1229,8 @@ std::tuple<int64_t, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> 
         reinterpret_cast<uint16_t*>(s2_zen3.data_ptr<at::BFloat16>()),
         E, K, G2
     );
+    advise_huge_tensor(s13_zen3);
+    advise_huge_tensor(s2_zen3);
 
     auto* layer = new CpuColdLayer();
     layer->layer_idx = layer_idx;
