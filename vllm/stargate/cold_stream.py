@@ -47,6 +47,7 @@ logger = logging.getLogger("vllm.stargate.cold_stream")
 
 ENV_STREAM_LOAD = "STARGATE_COLD_EXPERTS_STREAM_LOAD"
 ENV_CPU_COLD = "STARGATE_CPU_COLD_EXPERTS"
+ENV_HOST_COLD_SCALES = "STARGATE_HOST_COLD_SCALES"
 
 _SETTINGS_CACHE: dict[tuple[str, str, str], P.Settings | None] = {}
 
@@ -66,6 +67,13 @@ def stream_load_enabled(environ: dict[str, str] | None = None) -> bool:
 
 def cpu_cold_enabled(environ: dict[str, str] | None = None) -> bool:
     return _flag(ENV_CPU_COLD, environ=environ, default=False)
+
+
+def host_cold_scales_enabled(environ: dict[str, str] | None = None) -> bool:
+    """When True (with streaming Stage-2 CPU cold offload), allocate and retain
+    full per-layer Marlin scale masters in pinned host RAM and keep only hot
+    expert scales on GPU (~1.6 GiB VRAM saved on TP=1 Flash-Next)."""
+    return _flag(ENV_HOST_COLD_SCALES, environ=environ, default=False)
 
 
 def _cached_settings(environ: dict[str, str] | None = None) -> P.Settings | None:
@@ -115,6 +123,7 @@ class StreamState:
     wanted: set[int]
     num_experts: int
     use_cpu: bool
+    host_cold_scales: bool = False
     done: list[CE.ColdSplit] = field(default_factory=list)
     cpu_layers: int = 0
     uva_layers: int = 0
@@ -148,6 +157,7 @@ def prepare_stream_state(
         wanted=set(st.layers),
         num_experts=int(st.profile["num_experts"]),
         use_cpu=cpu_cold_enabled(environ),
+        host_cold_scales=host_cold_scales_enabled(environ),
     )
 
 
@@ -248,12 +258,8 @@ def _process_stage2_cpu_layer(
     if w2_cpu.device.type != "cpu":
         w2_cpu = w2_cpu.to("cpu")
 
-    s13_gpu = module.w13_weight_scale.data
-    s2_gpu = module.w2_weight_scale.data
-    if s13_gpu.device != target_device:
-        s13_gpu = s13_gpu.to(target_device)
-    if s2_gpu.device != target_device:
-        s2_gpu = s2_gpu.to(target_device)
+    s13_raw = module.w13_weight_scale.data
+    s2_raw = module.w2_weight_scale.data
 
     expert_map = getattr(module, "expert_map", None)
     if expert_map is None:
@@ -281,9 +287,17 @@ def _process_stage2_cpu_layer(
     N = w13_n // 2
     assert w2_cpu.shape == (E_local, K, N // 8), f"unexpected w2 shape {tuple(w2_cpu.shape)}"
 
-    # 1. Copy scales to CPU (small: ~20 MB/layer) and pack Zen-3 AVX2 CPU bank.
-    s13_cpu = s13_gpu.detach().to("cpu", non_blocking=False).contiguous()
-    s2_cpu = s2_gpu.detach().to("cpu", non_blocking=False).contiguous()
+    # 1. Pack Zen-3 AVX2 CPU bank (avoid D2H copy when scales were already loaded on CPU).
+    s13_cpu = (
+        s13_raw.detach().contiguous()
+        if s13_raw.device.type == "cpu"
+        else s13_raw.detach().to("cpu", non_blocking=False).contiguous()
+    )
+    s2_cpu = (
+        s2_raw.detach().contiguous()
+        if s2_raw.device.type == "cpu"
+        else s2_raw.detach().to("cpu", non_blocking=False).contiguous()
+    )
     cpu_layer = cpu_cold_moe.create_layer(
         layer_idx=layer_idx,
         w13_nfirst=w13_cpu.contiguous(),
@@ -331,7 +345,13 @@ def _process_stage2_cpu_layer(
         hot_w1 = None
         hot_w2 = None
 
-    # 4. Permute full GPU scales (exact match to _process_weights_marlin) and slice hot scales.
+    # 4. Permute this layer's scales on GPU (exact match to _process_weights_marlin)
+    # and slice hot scales; if STARGATE_HOST_COLD_SCALES=1, park the full permuted
+    # scale masters in pinned host RAM so VRAM holds ONLY the hot subset.
+    s13_gpu = s13_raw if s13_raw.device == target_device else s13_raw.to(target_device).contiguous()
+    s2_gpu = s2_raw if s2_raw.device == target_device else s2_raw.to(target_device).contiguous()
+    del s13_raw, s2_raw
+
     inter = int(module.intermediate_size_per_partition)
     marlin_s13 = moe_repack_chunk.permute_scales(
         s13_gpu,
@@ -349,17 +369,28 @@ def _process_stage2_cpu_layer(
         fp8_scale=False,
         max_chunk_bytes=repack_chunk,
     )
-    replace_parameter(module, "w13_weight_scale", marlin_s13)
-    replace_parameter(module, "w2_weight_scale", marlin_s2)
+    del s13_gpu, s2_gpu
 
     if plan.n_hot:
         idx_gpu = torch.tensor(plan.hot_local, dtype=torch.long, device=target_device)
-        hot_s1 = module.w13_weight_scale.data.index_select(0, idx_gpu).contiguous()
-        hot_s2 = module.w2_weight_scale.data.index_select(0, idx_gpu).contiguous()
+        hot_s1 = marlin_s13.index_select(0, idx_gpu).contiguous()
+        hot_s2 = marlin_s2.index_select(0, idx_gpu).contiguous()
         del idx_gpu
     else:
         hot_s1 = None
         hot_s2 = None
+
+    if state.host_cold_scales:
+        pin_s13 = torch.empty(marlin_s13.shape, dtype=marlin_s13.dtype, device="cpu", pin_memory=True)
+        pin_s13.copy_(marlin_s13)
+        pin_s2 = torch.empty(marlin_s2.shape, dtype=marlin_s2.dtype, device="cpu", pin_memory=True)
+        pin_s2.copy_(marlin_s2)
+        del marlin_s13, marlin_s2
+        replace_parameter(module, "w13_weight_scale", pin_s13)
+        replace_parameter(module, "w2_weight_scale", pin_s2)
+    else:
+        replace_parameter(module, "w13_weight_scale", marlin_s13)
+        replace_parameter(module, "w2_weight_scale", marlin_s2)
 
     # 5. Rebind layer's packed weight parameters to zero-copy views of the Zen-3
     # CPU buffers with exact Marlin tensor shapes (E, K//16, 2*N*2) / (E, N//16, K*2).
@@ -471,9 +502,9 @@ def process_and_split_module(
             )
             state.cpu_layers += 1
         else:
-            # Stage 1: move THIS layer's packed weights to GPU, repack in-place,
-            # immediately split hot GPU / cold pinned UVA, and release GPU master.
-            for k in CE.WEIGHT_NAMES:
+            # Stage 1: move THIS layer's packed weights (and host-allocated scales, if any)
+            # to GPU, repack in-place, immediately split hot GPU / cold pinned UVA, and release GPU master.
+            for k in CE.WEIGHT_NAMES + CE.SCALE_NAMES:
                 p = own[k]
                 if p.device != target_device:
                     old = p.data
@@ -526,14 +557,23 @@ def finalize_stream_state(
         for s in state.done[:1]
     )
     freed = sum(s.plan.n_cold for s in state.done) * per
+    if state.host_cold_scales:
+        per_scale = sum(
+            s.scale1[0].numel() * s.scale1.element_size()
+            + s.scale2[0].numel() * s.scale2.element_size()
+            for s in state.done[:1]
+            if s.scale1.device.type == "cpu"
+        )
+        freed += sum(s.plan.n_cold for s in state.done if s.scale1.device.type == "cpu") * per_scale
     backend = (
         f"CPU-AVX2={state.cpu_layers}, UVA={state.uva_layers}"
         if state.cpu_layers
         else f"UVA={state.uva_layers}"
     )
     logger.info(
-        "cold experts (stream, %s): %s; %d layers; hot_frac %g; GPU bytes saved on this rank %d",
+        "cold experts (stream, %s, host_cold_scales=%s): %s; %d layers; hot_frac %g; GPU bytes saved on this rank %d",
         backend,
+        state.host_cold_scales,
         state.settings.path,
         len(state.done),
         state.settings.hot_frac,

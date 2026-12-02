@@ -307,7 +307,11 @@ def swap_round(s: ColdSplit, swaps: int, margin: float) -> torch.Tensor | None:
         from vllm.stargate import cpu_cold_moe
 
         cpu_cold_moe.adaptive_copy_hot_weights(s, cand_l, vic_r, swap)
-        scale_pairs = ((s.hot_s1, s.scale1), (s.hot_s2, s.scale2))
+        scale_pairs = tuple(
+            pair
+            for pair in ((s.hot_s1, s.scale1), (s.hot_s2, s.scale2))
+            if pair[1].device.type != "cpu"
+        )
     else:
         scale_pairs = ((s.hot_w1, s.master_w1), (s.hot_w2, s.master_w2),
                        (s.hot_s1, s.scale1), (s.hot_s2, s.scale2))

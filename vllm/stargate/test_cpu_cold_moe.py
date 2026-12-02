@@ -276,3 +276,62 @@ def test_stage3_gather_experts_to_pinned() -> None:
         assert torch.equal(dst2, layer.w2_zen3[lids])
     finally:
         layer.close()
+
+
+def test_host_cold_scales_flag() -> None:
+    """STARGATE_HOST_COLD_SCALES is off by default and parses cleanly."""
+    assert cold_stream.host_cold_scales_enabled({}) is False
+    assert cold_stream.host_cold_scales_enabled({"STARGATE_HOST_COLD_SCALES": "0"}) is False
+    assert cold_stream.host_cold_scales_enabled({"STARGATE_HOST_COLD_SCALES": "false"}) is False
+    assert cold_stream.host_cold_scales_enabled({"STARGATE_HOST_COLD_SCALES": "1"}) is True
+    assert cold_stream.host_cold_scales_enabled({"STARGATE_HOST_COLD_SCALES": "true"}) is True
+
+
+def test_adaptive_copy_hot_weights_with_cpu_scales(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify adaptive hot swap copies both unpacked weights and CPU-master scales."""
+    from types import SimpleNamespace
+    from vllm.merlin import moe_repack_chunk
+
+    torch.manual_seed(23)
+    E, K, N = 6, 256, 128
+    w13 = torch.randint(-2**31, 2**31 - 1, (E, 2 * N, K // 8), dtype=torch.int32)
+    w2 = torch.randint(-2**31, 2**31 - 1, (E, K, N // 8), dtype=torch.int32)
+    s13 = (torch.randn(E, 2 * N, K // 128) * 0.02).to(torch.bfloat16)
+    s2 = (torch.randn(E, K, N // 128) * 0.02).to(torch.bfloat16)
+
+    # Use identity repack stub so this unit test runs purely on CPU without a GPU.
+    monkeypatch.setattr(moe_repack_chunk, "chunk_bytes", lambda: 64 << 20)
+    monkeypatch.setattr(moe_repack_chunk, "repack_qweight", lambda t, **_kw: t.clone())
+
+    layer = cpu_cold_moe.create_layer(0, w13, w2, s13, s2)
+    try:
+        # Pretend experts 0, 1 are initially hot; experts 2..5 are cold.
+        hot_w1 = w13[:2].clone()
+        hot_w2 = w2[:2].clone()
+        hot_s1 = s13[:2].clone()
+        hot_s2 = s2[:2].clone()
+        split = SimpleNamespace(
+            cpu_layer=layer,
+            scale1=s13,  # CPU master scales
+            scale2=s2,
+            hot_w1=hot_w1,
+            hot_w2=hot_w2,
+            hot_s1=hot_s1,
+            hot_s2=hot_s2,
+        )
+        # Swap victim slot 1 -> cold expert 4; slot 0 stays unchanged (swap=False).
+        cand_l = torch.tensor([3, 4], dtype=torch.long)
+        vic_r = torch.tensor([0, 1], dtype=torch.long)
+        swap = torch.tensor([False, True], dtype=torch.bool)
+        cpu_cold_moe.adaptive_copy_hot_weights(split, cand_l, vic_r, swap)
+
+        assert torch.equal(split.hot_w1[0], w13[0])
+        assert torch.equal(split.hot_w1[1], w13[4])
+        assert torch.equal(split.hot_w2[0], w2[0])
+        assert torch.equal(split.hot_w2[1], w2[4])
+        assert torch.equal(split.hot_s1[0], s13[0])
+        assert torch.equal(split.hot_s1[1], s13[4])
+        assert torch.equal(split.hot_s2[0], s2[0])
+        assert torch.equal(split.hot_s2[1], s2[4])
+    finally:
+        layer.close()

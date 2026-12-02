@@ -365,6 +365,43 @@ class _PrefillStreamer:
         self.h2d_used = [False, False]
         self.consume_used = [False, False]
 
+        # Optional 2-slot ping-pong buffers when STARGATE_HOST_COLD_SCALES=1
+        # parks full Marlin scales in pinned host RAM (~4.8 MiB VRAM total).
+        self.pin_s1: list[torch.Tensor] | None = None
+        self.pin_s2: list[torch.Tensor] | None = None
+        self.dev_s1: list[torch.Tensor] | None = None
+        self.dev_s2: list[torch.Tensor] | None = None
+        self._scale_spec: tuple[tuple[int, ...], tuple[int, ...], torch.dtype, torch.dtype] | None = None
+
+    def ensure_scale_buffers(
+        self,
+        s1_tail: tuple[int, ...],
+        s2_tail: tuple[int, ...],
+        s1_dtype: torch.dtype,
+        s2_dtype: torch.dtype,
+    ) -> None:
+        spec = (s1_tail, s2_tail, s1_dtype, s2_dtype)
+        if self._scale_spec == spec and self.pin_s1 is not None:
+            return
+        with torch.cuda.device(self.device):
+            self.pin_s1 = [
+                torch.empty((self.B, *s1_tail), dtype=s1_dtype, pin_memory=True)
+                for _ in range(2)
+            ]
+            self.pin_s2 = [
+                torch.empty((self.B, *s2_tail), dtype=s2_dtype, pin_memory=True)
+                for _ in range(2)
+            ]
+            self.dev_s1 = [
+                torch.empty((self.B, *s1_tail), dtype=s1_dtype, device=self.device)
+                for _ in range(2)
+            ]
+            self.dev_s2 = [
+                torch.empty((self.B, *s2_tail), dtype=s2_dtype, device=self.device)
+                for _ in range(2)
+            ]
+        self._scale_spec = spec
+
 
 def _get_or_create_prefill_streamer(
     device: torch.device, K: int, N: int, G: int
@@ -528,6 +565,14 @@ def _run_split_prefill_hybrid(
         batches = [gpu_list[i : i + B] for i in range(0, len(gpu_list), B)]
         n_batches = len(batches)
         h2d = streamer.h2d_stream
+        host_scales = split.scale1.device.type == "cpu" or split.scale2.device.type == "cpu"
+        if host_scales:
+            streamer.ensure_scale_buffers(
+                tuple(split.scale1.shape[1:]),
+                tuple(split.scale2.shape[1:]),
+                split.scale1.dtype,
+                split.scale2.dtype,
+            )
 
         def enqueue_h2d(bi: int) -> None:
             slot = bi & 1
@@ -549,13 +594,25 @@ def _run_split_prefill_hybrid(
             b_lids_h = streamer.batch_lids_host[slot]
             for local_slot, le in enumerate(lids):
                 b_lids_h[local_slot] = le
+            if host_scales:
+                lids_cpu = b_lids_h[:cur_b]
+                if split.scale1.device.type == "cpu":
+                    torch.index_select(split.scale1, 0, lids_cpu, out=streamer.pin_s1[slot][:cur_b])
+                if split.scale2.device.type == "cpu":
+                    torch.index_select(split.scale2, 0, lids_cpu, out=streamer.pin_s2[slot][:cur_b])
             with torch.cuda.stream(h2d):
                 if streamer.consume_used[slot]:
                     h2d.wait_event(streamer.consume_done[slot])
                 streamer.dev_w13[slot][:cur_b].copy_(streamer.pin_w13[slot][:cur_b], non_blocking=True)
                 streamer.dev_w2[slot][:cur_b].copy_(streamer.pin_w2[slot][:cur_b], non_blocking=True)
                 streamer.batch_map_dev[slot].copy_(b_map_h, non_blocking=True)
-                streamer.batch_lids_dev[slot][:cur_b].copy_(b_lids_h[:cur_b], non_blocking=True)
+                if host_scales:
+                    if split.scale1.device.type == "cpu":
+                        streamer.dev_s1[slot][:cur_b].copy_(streamer.pin_s1[slot][:cur_b], non_blocking=True)
+                    if split.scale2.device.type == "cpu":
+                        streamer.dev_s2[slot][:cur_b].copy_(streamer.pin_s2[slot][:cur_b], non_blocking=True)
+                if split.scale1.device.type != "cpu" or split.scale2.device.type != "cpu":
+                    streamer.batch_lids_dev[slot][:cur_b].copy_(b_lids_h[:cur_b], non_blocking=True)
                 streamer.h2d_done[slot].record(h2d)
                 streamer.h2d_used[slot] = True
 
@@ -579,9 +636,14 @@ def _run_split_prefill_hybrid(
             cuda_ops.zen3_to_kfirst_u4(streamer.dev_w2[slot][:cur_b], kf2)
             w2_marlin = vllm_ops.gptq_marlin_moe_repack(kf2, N, K, 4, is_a_8bit=False)
 
-            lids_dev = streamer.batch_lids_dev[slot][:cur_b]
-            s1_batch = split.scale1.index_select(0, lids_dev)
-            s2_batch = split.scale2.index_select(0, lids_dev)
+            if split.scale1.device.type == "cpu":
+                s1_batch = streamer.dev_s1[slot][:cur_b]
+            else:
+                s1_batch = split.scale1.index_select(0, streamer.batch_lids_dev[slot][:cur_b])
+            if split.scale2.device.type == "cpu":
+                s2_batch = streamer.dev_s2[slot][:cur_b]
+            else:
+                s2_batch = split.scale2.index_select(0, streamer.batch_lids_dev[slot][:cur_b])
             b_map = streamer.batch_map_dev[slot]
 
             b_align = split_align.align(
@@ -734,6 +796,14 @@ def adaptive_copy_hot_weights(
     )
     split.hot_w1.index_copy_(0, vic_active, w13_marlin)
     split.hot_w2.index_copy_(0, vic_active, w2_marlin)
+    if split.scale1.device.type == "cpu" and split.hot_s1 is not None:
+        split.hot_s1.index_copy_(
+            0, vic_active, split.scale1.index_select(0, cand_active).to(dev, non_blocking=False)
+        )
+    if split.scale2.device.type == "cpu" and split.hot_s2 is not None:
+        split.hot_s2.index_copy_(
+            0, vic_active, split.scale2.index_select(0, cand_active).to(dev, non_blocking=False)
+        )
 
 
 def pool_stats() -> dict[str, Any]:
