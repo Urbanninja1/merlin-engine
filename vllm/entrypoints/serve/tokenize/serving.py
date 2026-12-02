@@ -106,12 +106,16 @@ class ServingTokenization(BaseServing):
             if error_check_ret is not None:
                 return error_check_ret
 
+            from vllm.stargate.lora_defaults import merge_chat_template_kwargs
+
             _, engine_inputs = await self.online_renderer.preprocess_chat(
                 request,
                 request.messages,
                 default_template=self.chat_template,
                 default_template_content_format=self.chat_template_content_format,
-                default_template_kwargs=self.default_chat_template_kwargs,
+                default_template_kwargs=merge_chat_template_kwargs(
+                    request.model, self.default_chat_template_kwargs
+                ),
                 tool_dicts=tool_dicts,
                 skip_mm_cache=True,
             )

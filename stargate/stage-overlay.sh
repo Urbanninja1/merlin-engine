@@ -85,6 +85,7 @@ import vllm.stargate._stargate_cpu_cold_moe as cpu_ops
 import vllm.stargate.abliteration
 import vllm.stargate.cold_stream
 import vllm.stargate.cpu_cold_moe
+import vllm.stargate.lora_defaults
 import vllm.stargate.pinned_arena
 import vllm.models.inkling2
 import vllm.model_executor.models.ricursive

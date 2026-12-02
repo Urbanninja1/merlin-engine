@@ -160,6 +160,12 @@ class OpenAIServingCompletion(GenerateBaseServing):
         # Extract data_parallel_rank from header (router can inject it)
         data_parallel_rank = self._get_data_parallel_rank(raw_request)
 
+        from vllm.stargate.lora_defaults import merge_sampling_params
+
+        effective_sampling = merge_sampling_params(
+            request.model, self.default_sampling_params
+        )
+
         # Schedule the request and get the result generator.
         max_model_len = self.model_config.max_model_len
         generators: list[AsyncGenerator[RequestOutput, None]] = []
@@ -168,7 +174,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 max_model_len,
                 request.max_tokens,
                 self._extract_prompt_len(engine_input),
-                self.default_sampling_params,
+                effective_sampling,
                 self.override_max_tokens,
                 truncate_prompt_tokens=request.truncate_prompt_tokens,
             )
@@ -176,12 +182,12 @@ class OpenAIServingCompletion(GenerateBaseServing):
             sampling_params: SamplingParams | BeamSearchParams
             if request.use_beam_search:
                 sampling_params = request.to_beam_search_params(
-                    max_tokens, self.default_sampling_params
+                    max_tokens, effective_sampling
                 )
             else:
                 sampling_params = request.to_sampling_params(
                     max_tokens,
-                    self.default_sampling_params,
+                    effective_sampling,
                 )
 
             request_id_item = f"{request_id}-{i}"

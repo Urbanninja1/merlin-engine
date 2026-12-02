@@ -96,12 +96,16 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                     single_request, should_include_tools=tool_dicts is not None
                 )
             else:
+                from vllm.stargate.lora_defaults import merge_chat_template_kwargs
+
                 conversation, engine_prompts = await renderer.preprocess_chat(
                     single_request,
                     messages,
                     default_template=renderer.chat_template,
                     default_template_content_format=renderer.chat_template_content_format,
-                    default_template_kwargs=renderer.default_chat_template_kwargs,
+                    default_template_kwargs=merge_chat_template_kwargs(
+                        single_request.model, renderer.default_chat_template_kwargs
+                    ),
                     tool_dicts=tool_dicts,
                     parser=parser,
                 )
@@ -141,24 +145,29 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         data_parallel_rank = self._get_data_parallel_rank(raw_request)
         max_model_len = self.model_config.max_model_len
 
+        from vllm.stargate.lora_defaults import merge_sampling_params
+
         generators: list[AsyncGenerator[RequestOutput, None]] = []
         for i, engine_prompt in enumerate(engine_prompts):
             sub_request_id = f"{request_id}_{i}"
+            single_request = single_requests[i]
+            effective_sampling = merge_sampling_params(
+                single_request.model, self.default_sampling_params
+            )
             max_tokens = get_max_tokens(
                 max_model_len,
                 request.max_completion_tokens
                 if request.max_completion_tokens is not None
                 else request.max_tokens,
                 self._extract_prompt_len(engine_prompt),
-                self.default_sampling_params,
+                effective_sampling,
                 self.override_max_tokens,
             )
-            single_request = single_requests[i]
             lora_request = self._maybe_get_adapters(
                 single_request, supports_default_mm_loras=True
             )
             sampling_params = single_request.to_sampling_params(
-                max_tokens, self.default_sampling_params
+                max_tokens, effective_sampling
             )
             self._log_inputs(
                 sub_request_id,

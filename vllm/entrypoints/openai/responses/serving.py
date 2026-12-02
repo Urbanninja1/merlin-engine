@@ -217,13 +217,18 @@ class OpenAIServingResponses(GenerateBaseServing):
     def _effective_chat_template_kwargs(
         self, request: ResponsesRequest
     ) -> dict[str, Any]:
+        from vllm.stargate.lora_defaults import merge_chat_template_kwargs
+
+        defaults = merge_chat_template_kwargs(
+            request.model, self.chat_template_kwargs
+        )
         return (
             request.build_chat_params(
                 self.chat_template,
                 self.chat_template_content_format,
                 self.online_renderer.reasoning_effort_map,
             )
-            .with_defaults(self.chat_template_kwargs)
+            .with_defaults(defaults)
             .chat_template_kwargs
         )
 
@@ -447,6 +452,12 @@ class OpenAIServingResponses(GenerateBaseServing):
             available_tools = []
         tokenizer = self.renderer.get_tokenizer()
 
+        from vllm.stargate.lora_defaults import merge_sampling_params
+
+        effective_sampling = merge_sampling_params(
+            request.model, self.default_sampling_params
+        )
+
         for engine_input in engine_inputs:
             maybe_error = self._validate_generator_input(engine_input)
             if maybe_error is not None:
@@ -456,7 +467,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 max_model_len,
                 request.max_output_tokens,
                 self._extract_prompt_len(engine_input),
-                self.default_sampling_params,
+                effective_sampling,
                 self.override_max_tokens,
                 truncate_prompt_tokens=(
                     -1 if request.truncation != "disabled" else None
@@ -464,7 +475,7 @@ class OpenAIServingResponses(GenerateBaseServing):
             )
 
             sampling_params = request.to_sampling_params(
-                default_max_tokens, self.default_sampling_params
+                default_max_tokens, effective_sampling
             )
 
             trace_headers = (

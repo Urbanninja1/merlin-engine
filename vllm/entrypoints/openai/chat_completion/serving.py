@@ -195,6 +195,9 @@ class OpenAIServingChat(GenerateBaseServing):
         self.enable_force_include_usage = enable_force_include_usage
         self.enable_per_request_metrics = enable_per_request_metrics
         self.default_sampling_params = self.model_config.get_diff_sampling_param()
+        from vllm.stargate.lora_defaults import load_lora_defaults
+
+        load_lora_defaults()
         mc = self.model_config
         self.override_max_tokens = (
             self.default_sampling_params.get("max_tokens")
@@ -214,13 +217,18 @@ class OpenAIServingChat(GenerateBaseServing):
     def _effective_chat_template_kwargs(
         self, request: ChatCompletionRequest
     ) -> dict[str, Any]:
+        from vllm.stargate.lora_defaults import merge_chat_template_kwargs
+
+        defaults = merge_chat_template_kwargs(
+            request.model, self.default_chat_template_kwargs
+        )
         return (
             request.build_chat_params(
                 self.chat_template,
                 self.chat_template_content_format,
                 self.online_renderer.reasoning_effort_map,
             )
-            .with_defaults(self.default_chat_template_kwargs)
+            .with_defaults(defaults)
             .chat_template_kwargs
         )
 
@@ -352,6 +360,12 @@ class OpenAIServingChat(GenerateBaseServing):
         # Extract data_parallel_rank from header (router can inject it)
         data_parallel_rank = self._get_data_parallel_rank(raw_request)
 
+        from vllm.stargate.lora_defaults import merge_sampling_params
+
+        effective_sampling_defaults = merge_sampling_params(
+            request.model, self.default_sampling_params
+        )
+
         # Schedule the request and get the result generator.
         max_model_len = self.model_config.max_model_len
         generators: list[AsyncGenerator[RequestOutput, None]] = []
@@ -372,7 +386,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 if request.max_completion_tokens is not None
                 else request.max_tokens,
                 self._extract_prompt_len(engine_input),
-                self.default_sampling_params,
+                effective_sampling_defaults,
                 self.override_max_tokens,
                 truncate_prompt_tokens=request.truncate_prompt_tokens,
             )
@@ -380,12 +394,12 @@ class OpenAIServingChat(GenerateBaseServing):
             sampling_params: SamplingParams | BeamSearchParams
             if request.use_beam_search:
                 sampling_params = request.to_beam_search_params(
-                    max_tokens, self.default_sampling_params
+                    max_tokens, effective_sampling_defaults
                 )
             else:
                 sampling_params = request.to_sampling_params(
                     max_tokens,
-                    self.default_sampling_params,
+                    effective_sampling_defaults,
                 )
 
             self._log_inputs(

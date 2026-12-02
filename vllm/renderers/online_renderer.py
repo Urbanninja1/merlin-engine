@@ -221,13 +221,18 @@ class OnlineRenderer:
     def effective_chat_template_kwargs(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> dict[str, Any]:
+        from vllm.stargate.lora_defaults import merge_chat_template_kwargs
+
+        defaults = merge_chat_template_kwargs(
+            getattr(request, "model", None), self.default_chat_template_kwargs
+        )
         return (
             request.build_chat_params(
                 self.chat_template,
                 self.chat_template_content_format,
                 self.reasoning_effort_map,
             )
-            .with_defaults(self.default_chat_template_kwargs)
+            .with_defaults(defaults)
             .chat_template_kwargs
         )
 
@@ -306,12 +311,16 @@ class OnlineRenderer:
             if error_check_ret is not None:
                 return error_check_ret
 
+            from vllm.stargate.lora_defaults import merge_chat_template_kwargs
+
             conversation, engine_inputs = await self.preprocess_chat(
                 request,
                 request.messages,
                 default_template=self.chat_template,
                 default_template_content_format=self.chat_template_content_format,
-                default_template_kwargs=self.default_chat_template_kwargs,
+                default_template_kwargs=merge_chat_template_kwargs(
+                    request.model, self.default_chat_template_kwargs
+                ),
                 tool_dicts=tool_dicts,
                 parser=self.parser,
                 skip_mm_cache=skip_mm_cache,

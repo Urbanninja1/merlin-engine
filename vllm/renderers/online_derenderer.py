@@ -414,13 +414,18 @@ class OnlineDerenderer:
     ) -> dict[str, Any]:
         if self.use_harmony:
             return {}
+        from vllm.stargate.lora_defaults import merge_chat_template_kwargs
+
+        defaults = merge_chat_template_kwargs(
+            chat_request.model, self.default_chat_template_kwargs
+        )
         return (
             chat_request.build_chat_params(
                 self.chat_template,
                 self.chat_template_content_format,
                 self.reasoning_effort_map,
             )
-            .with_defaults(self.default_chat_template_kwargs)
+            .with_defaults(defaults)
             .chat_template_kwargs
         )
 
